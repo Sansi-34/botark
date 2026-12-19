@@ -1,0 +1,114 @@
+# BotArk Linux 服务器部署与运维指南
+
+> 本文档说明如何在无头 Linux 服务器上部署、登录、运维 BotArk，以及如何配合 MCP 调度接口对外提供单入口 Agent 调用能力。
+> 上游 `qybaihe/botark` 自 **v0.22.1**（2026-12-19）起发布了 Linux **桌面版**安装包（`.deb` 与 `.AppImage`）；本目录（`deploy/`）是 **Sansi-34/botark** 补充的服务器部署与运维模板。
+
+---
+
+## 一、架构与现状说明（务必先看）
+
+1. **当前可立即实现的形态：** 使用 `Xvfb`（虚拟显示）+ `Fluxbox` + `dbus-run-session` 在 Linux 服务器常驻运行 BotArk，通过 **SSH 端口转发 + noVNC** 完成首次账号登录，数据持久化到 `/data/botark`（或 `/var/lib/botark`）。
+2. **统一调度接口现状：**
+   - 项目已内置基于 MCP Streamable HTTP 的调度服务端（`src/main/mcp/dispatchServer.ts`），提供 `list_agents`、`delegate_task`、`get_task_result` 三个工具，并使用 Bearer Token（SHA-256 哈希保存）鉴权。
+   - **限制 1：** 目前仅接通了 **Grok Bot**（`dispatchGrok.ts`），其他平台（Meta Muse、ChatGPT Dot、Hark、Hermes、Antigravity、Gemini 等）尚未全部接入 `dispatchServer`。
+   - **限制 2：** 调度连接器默认绑定 `127.0.0.1`，且默认有 **15 分钟空闲自动关闭**（`src/main/mcp/dispatchIpc.ts` 的 `DEFAULT_IDLE_TIMEOUT_MS`）。
+   - **后续路线：** 下一步可在此 Fork 中继续实现“常驻模式开关 + 多平台调度注册层 + `/healthz` 与可选 REST 接口”。
+3. **合规与风控提示：**
+   - 本仓库保留原项目 MIT 许可证（见根目录 `LICENSE`）。
+   - 将消费级网页版 AI 账号放在机房服务器运行可能触发风控（验证码、异常登录或封禁），请优先评估官方 API 并遵守各平台服务条款。
+
+---
+
+## 二、方式 A：Docker Compose 部署（推荐）
+
+> 说明：以下配置按 Ubuntu 24.04 + BotArk `v0.22.1` `.deb` 编写，首次上线请在测试服务器验证后再投入长期使用。
+
+### 1. 准备环境变量
+
+```bash
+cd deploy
+cp .env.example .env
+# 编辑 .env，设置一个强 VNC_PASSWORD（仅用于首次登录）
+# 如需使用你自己 Fork 发布的定制版 .deb，可填写 BOTARK_DEB_URL
+```
+
+### 2. 构建并启动
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+```
+
+### 3. 通过 SSH 端口转发安全登录各平台账号
+
+**切勿将 6080 / 5900 端口直接暴露到公网！** 在你本地电脑执行：
+
+```bash
+ssh -L 6080:127.0.0.1:6080 <你的用户名>@<服务器IP>
+```
+
+然后在本地浏览器打开 `http://127.0.0.1:6080/vnc.html`，输入 `.env` 中的 `VNC_PASSWORD`，在画面里的 BotArk 客户端完成各平台账号登录和 MCP 白名单配置。
+
+### 4. 登录后加固
+
+登录完成后，建议清空 `.env` 里的 `VNC_PASSWORD` 并重建容器以关闭 VNC/noVNC：
+
+```bash
+sed -i 's/^VNC_PASSWORD=.*/VNC_PASSWORD=/' .env
+docker compose up -d
+```
+
+### 5. 常用运维命令
+
+```bash
+# 查看状态与日志
+docker compose ps
+docker compose logs --tail=100 botark
+
+# 备份持久化数据卷（包含登录态与加密库，注意保密）
+docker run --rm -v deploy_botark-data:/data -v "$(pwd)":/backup ubuntu:24.04 \
+  tar czf /backup/botark-data-$(date +%F).tar.gz -C /data .
+
+# 升级 BotArk 版本（修改 .env 中 BOTARK_VERSION 或 BOTARK_DEB_URL 后）
+docker compose build --no-cache
+docker compose up -d
+```
+
+---
+
+## 三、方式 B：systemd 直接托管（非 Docker）
+
+适合已经通过 `.deb` 或 `.AppImage` 直接安装到 Linux 服务器的环境：
+
+1. 安装依赖（Ubuntu/Debian）：
+   ```bash
+   sudo apt-get update
+   sudo apt-get install -y xvfb dbus-x11 libsecret-1-0
+   ```
+2. 创建专用用户与数据目录：
+   ```bash
+   sudo useradd -r -m -s /usr/sbin/nologin botark
+   sudo mkdir -p /var/lib/botark /etc/botark
+   sudo chown -R botark:botark /var/lib/botark
+   ```
+3. 确认可执行文件路径（`.deb` 通常位于 `/usr/bin/botark` 或 `/opt/BotArk/botark`）：
+   ```bash
+   which botark || ls -l /opt/BotArk/botark
+   ```
+4. 安装并启动服务（按需修改 `deploy/botark.service` 中的 `ExecStart` 路径）：
+   ```bash
+   sudo cp deploy/botark.service /etc/systemd/system/botark.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now botark
+   sudo journalctl -u botark -f
+   ```
+
+> 如需使用 `.AppImage` 便携模式，可将 `.AppImage` 放在独立目录并在同目录放置 `BotArkData/` 或 `.botark-portable` 标记文件（已在 `Sansi-34/botark` 与上游 PR `#186` 中修复对 `APPIMAGE` 环境变量的识别）。
+
+---
+
+## 四、远程暴露统一调度接口（MCP）安全建议
+
+1. **优先走私网（最推荐）：** 使用 **Tailscale** 或 **WireGuard** 将你的主控 Agent 所在机器与 Linux 服务器组入同一私网，不要直接把管理接口裸露到公网。
+2. **公网反向代理：** 若确需公网访问，请在 `127.0.0.1` 前放置 Caddy/Nginx（强制 HTTPS + 强 Bearer Token + 限流 + 仅开放白名单智能体）；避免直接依赖无密码保护的临时隧道。
+3. **无桌面钥匙串说明：** 服务器通常没有 GNOME Keyring / KWallet。`BOTARK_PASSWORD_STORE=basic` 仅做弱混淆、不等同于系统钥匙串加密，仅可在严格隔离的测试环境中使用；生产环境建议配置真实 Secret Service 或等待后续纯 Node.js Headless 网关模式。

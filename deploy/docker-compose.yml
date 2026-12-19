@@ -1,0 +1,31 @@
+services:
+  botark:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BOTARK_VERSION: "${BOTARK_VERSION:-0.22.1}"
+        BOTARK_DEB_URL: "${BOTARK_DEB_URL:-}"
+        INSTALL_CLOUDFLARED: "${INSTALL_CLOUDFLARED:-false}"
+    container_name: botark-server
+    restart: unless-stopped
+    shm_size: "1gb"
+    # 安全默认：只绑定宿主机 127.0.0.1；通过 SSH 端口转发访问 noVNC：
+    # ssh -L 6080:127.0.0.1:6080 user@your-server
+    # 注意：entrypoint.sh 内 websockify 监听容器内 127.0.0.1，如需从宿主机映射访问请使用 network_mode: host
+    # （并确保服务器防火墙不放行 6080），或按说明改为绑定容器网卡并仅映射 127.0.0.1:6080。
+    network_mode: host
+    environment:
+      VNC_PASSWORD: "${VNC_PASSWORD:-}"
+      NOVNC_PORT: "${NOVNC_PORT:-6080}"
+      VNC_PORT: "${VNC_PORT:-5900}"
+      SCREEN_GEOMETRY: "${SCREEN_GEOMETRY:-1440x900x24}"
+      BOTARK_DATA_DIR: /data/botark
+      BOTARK_DISABLE_SANDBOX: "${BOTARK_DISABLE_SANDBOX:-true}"
+      BOTARK_DISABLE_GPU: "${BOTARK_DISABLE_GPU:-true}"
+      BOTARK_PASSWORD_STORE: "${BOTARK_PASSWORD_STORE:-}"
+    volumes:
+      - botark-data:/data/botark
+
+volumes:
+  botark-data:

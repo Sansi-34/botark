@@ -1,7 +1,8 @@
 > [!NOTE]
-> **Custom Fork — [Sansi-34/botark](https://github.com/Sansi-34/botark)**（基于 MIT 开源项目 [qybaihe/botark](https://github.com/qybaihe/botark) 二次开发）
+> **Custom Fork — [Sansi-34/botark](https://github.com/Sansi-34/botark)**（基于 MIT 开源项目 [qybaihe/botark](https://github.com/qybaihe/botark) 二次开发，重点面向 **Linux 部署运维与统一多 Agent 调度**）
 >
 > 当前分支已包含以下改进：
+> - **Linux 服务器部署与运维套件（[`deploy/`](deploy/) · [部署运维指南](deploy/README.md)）**：提供 `Dockerfile`、`docker-compose.yml`（Xvfb + Fluxbox + 仅限回环的 noVNC）、`systemd` 服务模板与 `.env.example`，支持安全首次登录、持久化卷备份与版本升级
 > - **Linux AppImage 便携模式修复**：支持读取 `APPIMAGE` 环境变量定位 `.AppImage` 同目录的 `BotArkData/` 或 `.botark-portable` 标记（上游 PR [#186](https://github.com/qybaihe/botark/pull/186)）
 > - **Linux `.deb` 自动更新降级**：仅在 `APPIMAGE` 运行时启用原地自动安装，`.deb` 等安装方式自动降级为打开 Release 页手动下载
 > - **跨平台 `cloudflared` 安装指引**：补充 Windows（`winget`）与 Linux（`apt`/`.deb`/`.rpm`/二进制）安装提示（同步更新 `zh`/`ja`/`es`/`ko` 词典）
