@@ -304,7 +304,7 @@ export const KO: Record<string, string> = {
   "Check account connections": "계정 연결 확인",
   "Check for updates": "업데이트 확인",
   "Check status": "상태 확인",
-  "Check the Grok Bot agents above and click Enable connector (requires cloudflared, e.g. `brew install cloudflared`).": "위의 Grok Bot 에이전트를 확인하고 커넥터 사용을 클릭해 주세요 (cloudflared 필요, 예: `brew install cloudflared`).",
+  "Check the Grok Bot agents above and click Enable connector (requires cloudflared, e.g. `brew install cloudflared` on macOS, `winget install --id Cloudflare.cloudflared` on Windows, or official apt/.deb/.rpm packages or binary on Linux).": "위의 Grok Bot 에이전트를 확인하고 커넥터 사용을 클릭해 주세요 (cloudflared 필요, 예: macOS는 `brew install cloudflared`, Windows는 `winget install --id Cloudflare.cloudflared`, Linux는 공식 apt/.deb/.rpm 패키지 또는 바이너리 설치).",
   "Check usage and review requests that need approval.": "사용량을 확인하고 승인이 필요한 요청을 검토해요.",
   "Checked connections and synced sessions for {count} accounts": "{count}개 계정의 연결을 확인하고 세션을 동기화했어요",
   "Checking connection…": "연결 확인 중…",

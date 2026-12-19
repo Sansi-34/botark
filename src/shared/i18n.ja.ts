@@ -304,7 +304,7 @@ export const JA: Record<string, string> = {
   "Check account connections": "アカウント接続を確認",
   "Check for updates": "アップデートを確認",
   "Check status": "ステータスを確認する",
-  "Check the Grok Bot agents above and click Enable connector (requires cloudflared, e.g. `brew install cloudflared`).": "上記の Grok Bot エージェントをチェックし、[コネクタを有効にする] をクリックします (cloudflared が必要です。例: `brew install cloudflared`)。",
+  "Check the Grok Bot agents above and click Enable connector (requires cloudflared, e.g. `brew install cloudflared` on macOS, `winget install --id Cloudflare.cloudflared` on Windows, or official apt/.deb/.rpm packages or binary on Linux).": "上記の Grok Bot エージェントをチェックし、[コネクタを有効にする] をクリックします (cloudflared が必要です。例: macOS では `brew install cloudflared`、Windows では `winget install --id Cloudflare.cloudflared`、Linux では公式の apt/.deb/.rpm パッケージまたはバイナリをインストール)。",
   "Check usage and review requests that need approval.": "使用状況を確認し、承認が必要なリクエストを確認します。",
   "Checked connections and synced sessions for {count} accounts": "{count} 個のアカウントの接続と同期セッションを確認しました",
   "Checking connection…": "接続を確認中…",
