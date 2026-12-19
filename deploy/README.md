@@ -77,6 +77,15 @@ docker compose build --no-cache
 docker compose up -d
 ```
 
+### 6. 在你的 Fork 一键打包发布 Linux 定制版（`.deb` + `.AppImage`）
+
+仓库已包含轻量工作流 [`.github/workflows/linux-release.yml`](../.github/workflows/linux-release.yml)（只打包 Linux，不跑 macOS/Windows，且不会与上游 `v*` 标签冲突）：
+
+1. 在 GitHub 打开你的 Fork → **Actions**（首次需点击启用）→ 左侧选择 **Linux Build & Release** → **Run workflow**
+2. `release_tag` 留空时仅输出 Actions Artifact（保留 14 天）；填写如 `linux-v0.22.1-custom.1` 时会自动在 **你的 Fork 仓库** 发布 Release 并附上 `.deb`、`.AppImage`、`latest-linux.yml` 和 `SHA256SUMS.txt`
+3. 也可在本地打标签推送触发：`git tag linux-v0.22.1-custom.1 && git push fork linux-v0.22.1-custom.1`
+4. 发布后，把 `.env` 中的 `BOTARK_DEB_URL` 指向你 Fork Release 的 `.deb` 链接即可让 `Dockerfile` 自动安装你的定制版（含常驻 MCP 网关模式与 `/healthz`）
+
 ---
 
 ## 三、方式 B：systemd 直接托管（非 Docker）

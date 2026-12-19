@@ -1,0 +1,127 @@
+name: Linux Build & Release
+
+# Lightweight Linux-only workflow for this fork (builds AppImage + deb + latest-linux.yml + SHA256SUMS.txt).
+# - Manual run (workflow_dispatch): leave `release_tag` empty to only upload Actions artifacts,
+#   or set e.g. `linux-v0.22.1-custom.1` to publish a GitHub Release in this repository.
+# - Tag push (`linux-v*`): builds and publishes automatically without conflicting with upstream `v*` tags.
+on:
+  push:
+    tags: ['linux-v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional Release tag (e.g. linux-v0.22.1-custom.1). Leave empty for artifact-only build.'
+        required: false
+        type: string
+        default: ''
+      run_checks:
+        description: 'Run typecheck and unit tests before packaging'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: linux-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux:
+    name: Package Linux (AppImage + deb)
+    runs-on: ubuntu-latest
+    env:
+      # Unsigned build (no Apple/Windows signing secrets needed on Linux).
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      EVENT_NAME: ${{ github.event_name }}
+      REF_NAME: ${{ github.ref_name }}
+      INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+      RUN_CHECKS: ${{ inputs.run_checks }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="${INPUT_RELEASE_TAG:-}"
+          fi
+          if [ -n "$TAG" ] && ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid release tag format: $TAG"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "pkg_version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - run: npm ci
+
+      - name: Typecheck
+        if: env.EVENT_NAME == 'push' || env.RUN_CHECKS != 'false'
+        run: npm run typecheck
+
+      - name: Unit tests
+        if: env.EVENT_NAME == 'push' || env.RUN_CHECKS != 'false'
+        run: npm test
+
+      - name: Build Electron bundles
+        run: npx electron-vite build
+
+      - name: Package Linux installers (no electron-builder publish)
+        run: npx electron-builder --config electron-builder.config.cjs --linux --publish never
+
+      - name: Verify Linux outputs and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f release/latest-linux.yml || { echo "::error::release/latest-linux.yml missing"; ls -la release; exit 1; }
+          ls release/*.AppImage >/dev/null || { echo "::error::AppImage missing"; ls -la release; exit 1; }
+          ls release/*.deb >/dev/null || { echo "::error::deb missing"; ls -la release; exit 1; }
+          (cd release && sha256sum *.AppImage *.deb latest-linux.yml > SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+          cat release/latest-linux.yml
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: botark-linux-x64-${{ steps.meta.outputs.pkg_version }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            release/*.AppImage
+            release/*.deb
+            release/latest-linux.yml
+            release/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release in this repository
+        if: steps.meta.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PKG_VERSION: ${{ steps.meta.outputs.pkg_version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(release/*.AppImage release/*.deb release/latest-linux.yml release/SHA256SUMS.txt)
+          if [ "${#assets[@]}" -lt 4 ]; then
+            echo "::error::Expected AppImage, deb, latest-linux.yml, and SHA256SUMS.txt"
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets with --clobber."
+            gh release upload "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "BotArk Linux $TAG (base v$PKG_VERSION)" \
+              --generate-notes
+          fi
