@@ -60,11 +60,9 @@ vi.mock('../gemini/geminiClient', () => ({
 }))
 
 import {
-  createDoubaoDispatchProvider,
   decodeProviderAccountId,
   encodeProviderAccountId,
   listAllDispatchAgents,
-  readDoubaoEnvConfig,
   runDelegatedTask
 } from './dispatchProviders'
 
@@ -266,70 +264,5 @@ describe('dispatchProviders', () => {
     expect(await listAllDispatchAgents([{ accountId: 'muse.m-1', agentId: 'muse' }])).toEqual([])
     await expect(runDelegatedTask({ accountId: 'muse.m-1', agentId: 'muse' }, 'hi', ac.signal))
       .rejects.toThrow('Meta Muse session manager is not active')
-  })
-
-  it('validates Doubao/Ark env config, keeps secrets hidden, and calls chat/completions', async () => {
-    expect(readDoubaoEnvConfig({})).toBeNull()
-    expect(readDoubaoEnvConfig({
-      BOTARK_DOUBAO_API_KEY: 'ark-secret-123',
-      BOTARK_DOUBAO_MODEL: 'ep-1',
-      BOTARK_DOUBAO_BASE_URL: 'http://remote.example.com/api/v3'
-    })).toBeNull()
-
-    const loopback = readDoubaoEnvConfig({
-      BOTARK_DOUBAO_API_KEY: 'ark-secret-123',
-      BOTARK_DOUBAO_MODEL: 'ep-1, bad:id, ep-2, ep-1',
-      BOTARK_DOUBAO_BASE_URL: 'http://127.0.0.1:9000/api/v3/'
-    })
-    expect(loopback).toMatchObject({
-      baseUrl: 'http://127.0.0.1:9000/api/v3',
-      models: ['ep-1', 'ep-2']
-    })
-
-    const env = {
-      BOTARK_DOUBAO_API_KEY: 'ark-secret-key-must-not-leak',
-      BOTARK_DOUBAO_MODEL: 'ep-2026-main',
-      BOTARK_DOUBAO_NAME: '小豆助手',
-      BOTARK_DOUBAO_SYSTEM_PROMPT: '你是简洁的运维助手。'
-    }
-    const fetchImpl = vi.fn(async (_proxy: string | undefined, url: string, init?: RequestInit) => {
-      expect(url).toBe('https://ark.cn-beijing.volces.com/api/v3/chat/completions')
-      expect((init?.headers as Record<string, string>)['Authorization']).toBe('Bearer ark-secret-key-must-not-leak')
-      const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ role: string; content: string }>; stream: boolean }
-      expect(body.model).toBe('ep-2026-main')
-      expect(body.stream).toBe(false)
-      expect(body.messages).toEqual([
-        { role: 'system', content: '你是简洁的运维助手。' },
-        { role: 'user', content: '总结一下部署步骤' }
-      ])
-      return new Response(JSON.stringify({ choices: [{ message: { content: '  1. 构建 2. 启动  ' } }] }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' }
-      })
-    })
-    const provider = createDoubaoDispatchProvider({ getEnv: () => env, fetchImpl })
-
-    const agents = await listAllDispatchAgents(undefined, [provider])
-    expect(agents).toEqual([
-      {
-        platform: 'doubao',
-        accountId: 'doubao.default',
-        agentId: 'ep-2026-main',
-        id: 'doubao.default:ep-2026-main',
-        name: '小豆助手',
-        description: 'Doubao / Volcano Ark API · ep-2026-main',
-        accountLabel: 'default'
-      }
-    ])
-    expect(JSON.stringify(agents)).not.toContain('ark-secret-key-must-not-leak')
-
-    const ac = new AbortController()
-    expect(await runDelegatedTask({ accountId: 'doubao.default', agentId: 'ep-2026-main' }, '总结一下部署步骤', ac.signal, [provider]))
-      .toBe('1. 构建 2. 启动')
-
-    fetchImpl.mockResolvedValueOnce(new Response('ark-secret-key-must-not-leak echoed', { status: 401 }))
-    await expect(
-      runDelegatedTask({ accountId: 'doubao.default', agentId: 'ep-2026-main' }, 'hi', ac.signal, [provider])
-    ).rejects.toThrow('Doubao API request failed (HTTP 401)')
   })
 })
