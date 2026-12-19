@@ -277,7 +277,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
           {
             name: 'list_agents',
             description:
-              'List the allowlisted BotArk agents (across Grok Bot, Hermes, Gemini, ChatGPT Dot, and Meta Muse) this connector can delegate tasks to. Returns { agents: [{ id, name, description, platform? }] }.',
+              'List the allowlisted BotArk agents (across Grok Bot, Hermes, Gemini, ChatGPT Dot, Meta Muse, and Doubao) this connector can delegate tasks to. Returns { agents: [{ id, name, description, platform? }] }.',
             inputSchema: { type: 'object', properties: {}, additionalProperties: false }
           },
           {

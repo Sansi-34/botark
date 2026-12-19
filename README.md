@@ -3,7 +3,7 @@
 >
 > 当前分支已包含以下改进：
 > - **Linux 服务器部署与运维套件（[`deploy/`](deploy/) · [部署运维指南](deploy/README.md)）**：提供 `Dockerfile`、`docker-compose.yml`（Xvfb + Fluxbox + 仅限回环的 noVNC）、`systemd` 服务模板与 `.env.example`，支持安全首次登录、持久化卷备份与版本升级
-> - **常驻 MCP 调度网关增强**：支持 `BOTARK_DISPATCH_AUTOSTART`、`BOTARK_DISPATCH_PERSISTENT`（关闭 15 分钟空闲自动关闭）、固定端口/监听地址与 `BOTARK_DISPATCH_TOKEN_SHA256`，新增免鉴权存活探针 `GET /healthz`，并通过可插拔注册层统一调度 **Grok Bot + Hermes + Gemini (API) + ChatGPT Dot + Meta Muse**
+> - **常驻 MCP 调度网关增强**：支持 `BOTARK_DISPATCH_AUTOSTART`、`BOTARK_DISPATCH_PERSISTENT`（关闭 15 分钟空闲自动关闭）、固定端口/监听地址与 `BOTARK_DISPATCH_TOKEN_SHA256`，新增免鉴权存活探针 `GET /healthz`，并通过可插拔注册层统一调度 **Grok Bot + Hermes + Gemini (API) + ChatGPT Dot + Meta Muse + 豆包（火山方舟 Ark API）**
 > - **一键 Linux 打包发布工作流（[`linux-release.yml`](.github/workflows/linux-release.yml)）**：仅构建 Linux `AppImage` + `.deb` + `latest-linux.yml` + `SHA256SUMS.txt`，支持 Actions 手动运行或推送 `linux-v*` 标签发布到本 Fork 的 Release
 > - **Linux AppImage 便携模式修复**：支持读取 `APPIMAGE` 环境变量定位 `.AppImage` 同目录的 `BotArkData/` 或 `.botark-portable` 标记（上游 PR [#186](https://github.com/qybaihe/botark/pull/186)）
 > - **Linux `.deb` 自动更新降级**：仅在 `APPIMAGE` 运行时启用原地自动安装，`.deb` 等安装方式自动降级为打开 Release 页手动下载

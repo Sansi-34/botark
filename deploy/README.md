@@ -11,9 +11,9 @@
 2. **统一调度接口现状：**
    - 项目已内置基于 MCP Streamable HTTP 的调度服务端（`src/main/mcp/dispatchServer.ts`），提供 `list_agents`、`delegate_task`、`get_task_result` 三个工具，并使用 Bearer Token（SHA-256 哈希保存）鉴权。
    - **已在本 Fork 增强（常驻网关模式）：** 支持通过 `BOTARK_DISPATCH_AUTOSTART=1`、`BOTARK_DISPATCH_PERSISTENT=1`、`BOTARK_DISPATCH_PORT=18765`、`BOTARK_DISPATCH_TOKEN_SHA256=<64位哈希>` 开机常驻启动（默认仅监听 `127.0.0.1`、不启动临时公网隧道、关闭 15 分钟空闲自动关闭），并新增免鉴权存活探针 **`GET /healthz`**（不返回任何敏感信息，不重置空闲计时）。
-   - **已在本 Fork 增强（多平台统一调度）：** 新增可插拔注册层 `src/main/mcp/dispatchProviders.ts`，目前统一接入 **Grok Bot**、**Hermes**、**Google Gemini (API)**、**ChatGPT Dot** 与 **Meta Muse** 五大平台（使用 `<platform>.<accountId>:<agentId>` 命名空间，保持原 Grok 目标 ID 100% 向后兼容；`list_agents` 会附带 `platform` 字段，单平台异常隔离且不暴露 API Key / Token）。
-     - *说明：* ChatGPT Dot 基于其持久化 Calpico 房间收发消息（不是临时新会话）；Meta Muse 需先在桌面/noVNC 中打开并登录对应账号会话后才会出现在列表中（调度请求使用 `room-turn-*` 隔离前缀，不修改你的 1:1 选中会话）。
-   - **后续可扩展：** 其余平台（Hark、Antigravity、Gemini Web、Cue、DS Bot、Orca）可按同一 `DispatchProvider` 接口逐个接入。
+   - **已在本 Fork 增强（多平台统一调度）：** 新增可插拔注册层 `src/main/mcp/dispatchProviders.ts`，目前统一接入 **Grok Bot**、**Hermes**、**Google Gemini (API)**、**ChatGPT Dot**、**Meta Muse** 与 **豆包 / 火山方舟 Ark API** 六大平台（使用 `<platform>.<accountId>:<agentId>` 命名空间，保持原 Grok 目标 ID 100% 向后兼容；`list_agents` 会附带 `platform` 字段，单平台异常隔离且不暴露 API Key / Token）。
+     - *说明：* ChatGPT Dot 基于其持久化 Calpico 房间收发消息（不是临时新会话）；Meta Muse 需先在桌面/noVNC 中打开并登录对应账号会话后才会出现在列表中（调度请求使用 `room-turn-*` 隔离前缀，不修改你的 1:1 选中会话）；豆包通过火山方舟官方 OpenAI 兼容 API 直连（配置 `.env` 中的 `BOTARK_DOUBAO_API_KEY` 与 `BOTARK_DOUBAO_MODEL`，并在白名单中加入 `{"accountId":"doubao.default","agentId":"<ep-...>"}` 即可启用）。
+   - **后续可扩展：** 其余平台（Hark、Antigravity、Gemini Web、Cue、DS Bot、Orca）或扣子 Coze 智能体 API 可按同一 `DispatchProvider` 接口逐个接入。
    - **注意：** 上述常驻环境变量需使用基于本 Fork `main` 构建的安装包（`npm run dist:linux`）才会生效；若直接下载上游 `v0.22.1` `.deb`，则仍为桌面版默认行为。
 3. **合规与风控提示：**
    - 本仓库保留原项目 MIT 许可证（见根目录 `LICENSE`）。

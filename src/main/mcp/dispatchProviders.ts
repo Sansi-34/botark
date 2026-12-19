@@ -15,6 +15,7 @@ import {
 import { sendHermesMessage, stopHermesRun } from '../hermes/hermesClient'
 import { hermesHandleFromUrl, listHermesAccountRecords } from '../hermes/hermesStore'
 import { getPrimaryMuseManager } from '../muse/museIpc'
+import { proxyFetch } from '../proxyTransport'
 import { listGrokAgentsForAccounts, runDelegatedGrokTask } from './dispatchGrok'
 import { canonicalDispatchAgentId } from './dispatchServer'
 
@@ -24,8 +25,12 @@ const PLATFORM_PREFIXES: Record<PrefixedDispatchPlatform, string> = {
   hermes: 'hermes.',
   gemini: 'gemini.',
   dot: 'dot.',
-  muse: 'muse.'
+  muse: 'muse.',
+  doubao: 'doubao.'
 }
+
+const DOUBAO_DEFAULT_BASE_URL = 'https://ark.cn-beijing.volces.com/api/v3'
+const DOUBAO_DEFAULT_ACCOUNT_ID = 'default'
 
 const ALL_PREFIXES = Object.values(PLATFORM_PREFIXES)
 
@@ -324,12 +329,154 @@ export const museDispatchProvider: DispatchProvider = {
   }
 }
 
+export interface DoubaoEnvConfig {
+  baseUrl: string
+  apiKey: string
+  models: string[]
+  name?: string
+  systemPrompt?: string
+  proxyUrl?: string
+}
+
+function normalizeDoubaoBaseUrl(raw: string | undefined): string | null {
+  const candidate = raw?.trim() || DOUBAO_DEFAULT_BASE_URL
+  let url: URL
+  try {
+    url = new URL(candidate)
+  } catch {
+    return null
+  }
+  const isLoopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback)) || url.username || url.password || url.search || url.hash) {
+    return null
+  }
+  return url.href.replace(/\/+$/, '')
+}
+
+/**
+ * Read Volcano Ark / Doubao OpenAI-compatible API settings from env.
+ * Returns `null` unless both an API key and at least one model/endpoint ID (`ep-...`) are configured.
+ */
+export function readDoubaoEnvConfig(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): DoubaoEnvConfig | null {
+  const apiKey = env['BOTARK_DOUBAO_API_KEY']?.trim()
+  if (!apiKey || /[^!-~]/.test(apiKey)) return null
+  const baseUrl = normalizeDoubaoBaseUrl(env['BOTARK_DOUBAO_BASE_URL'])
+  if (!baseUrl) return null
+  const models = (env['BOTARK_DOUBAO_MODEL'] ?? '')
+    .split(',')
+    .map((m) => m.trim())
+    .filter((m) => Boolean(m) && !m.includes(':') && m.length <= 256)
+  if (models.length === 0) return null
+  const name = env['BOTARK_DOUBAO_NAME']?.trim() || undefined
+  const systemPrompt = env['BOTARK_DOUBAO_SYSTEM_PROMPT']?.trim() || undefined
+  const proxyUrl = env['BOTARK_DOUBAO_PROXY']?.trim() || undefined
+  return { baseUrl, apiKey, models: [...new Set(models)], name, systemPrompt, proxyUrl }
+}
+
+function extractChatCompletionText(payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return ''
+  const choices = (payload as { choices?: unknown }).choices
+  if (!Array.isArray(choices) || choices.length === 0) return ''
+  const first = choices[0] as { message?: { content?: unknown } } | undefined
+  const content = first?.message?.content
+  if (typeof content === 'string') return content.trim()
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (!part || typeof part !== 'object') return ''
+        const text = (part as { text?: unknown }).text
+        return typeof text === 'string' ? text.trim() : ''
+      })
+      .filter(Boolean)
+      .join('\n')
+  }
+  return ''
+}
+
+export function createDoubaoDispatchProvider(
+  deps: {
+    getEnv?: () => Readonly<Record<string, string | undefined>>
+    fetchImpl?: (proxyUrl: string | undefined, input: string, init?: RequestInit) => Promise<Response>
+  } = {}
+): DispatchProvider {
+  const getEnv = deps.getEnv ?? (() => process.env)
+  const doFetch = deps.fetchImpl ?? proxyFetch
+  return {
+    platform: 'doubao',
+    matchesTarget(target) {
+      return target.accountId.startsWith(PLATFORM_PREFIXES.doubao)
+    },
+    async listAgents(targets) {
+      const cfg = readDoubaoEnvConfig(getEnv())
+      if (!cfg) return []
+      const accountId = encodeProviderAccountId('doubao', DOUBAO_DEFAULT_ACCOUNT_ID)
+      const options: DispatchGrokAgentOption[] = cfg.models.map((modelId) => {
+        const label =
+          cfg.models.length === 1 && cfg.name ? cfg.name : `Doubao (${modelId})`
+        return {
+          platform: 'doubao',
+          accountId,
+          agentId: modelId,
+          id: canonicalDispatchAgentId(accountId, modelId),
+          name: label,
+          description: `Doubao / Volcano Ark API · ${modelId}`,
+          accountLabel: DOUBAO_DEFAULT_ACCOUNT_ID
+        }
+      })
+      return filterToTargets(options, targets)
+    },
+    async runTask(target, task, signal) {
+      const rawAccountId = decodeProviderAccountId('doubao', target.accountId)
+      if (!rawAccountId) throw new Error('Invalid Doubao dispatch account ID')
+      const cfg = readDoubaoEnvConfig(getEnv())
+      if (!cfg) throw new Error('Doubao API is not configured (set BOTARK_DOUBAO_API_KEY and BOTARK_DOUBAO_MODEL).')
+      const modelId = target.agentId.trim()
+      if (!cfg.models.includes(modelId)) {
+        throw new Error('Requested Doubao model/endpoint is not configured in BOTARK_DOUBAO_MODEL.')
+      }
+      signal.throwIfAborted()
+
+      const messages: Array<{ role: 'system' | 'user'; content: string }> = []
+      if (cfg.systemPrompt) messages.push({ role: 'system', content: cfg.systemPrompt })
+      messages.push({ role: 'user', content: task })
+
+      try {
+        const res = await doFetch(cfg.proxyUrl, `${cfg.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfg.apiKey}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ model: modelId, messages, stream: false }),
+          signal
+        })
+        if (!res.ok) {
+          throw new Error(`Doubao API request failed (HTTP ${res.status})`)
+        }
+        const data: unknown = await res.json()
+        signal.throwIfAborted()
+        const text = extractChatCompletionText(data)
+        if (!text) throw new Error('The Doubao agent did not return a text reply.')
+        return text
+      } catch (error) {
+        if (signal.aborted) throw abortError('Timed out waiting for the agent reply.')
+        throw error
+      }
+    }
+  }
+}
+
+export const doubaoDispatchProvider: DispatchProvider = createDoubaoDispatchProvider()
+
 const BUILTIN_PROVIDERS: readonly DispatchProvider[] = [
   grokDispatchProvider,
   hermesDispatchProvider,
   geminiDispatchProvider,
   dotDispatchProvider,
-  museDispatchProvider
+  museDispatchProvider,
+  doubaoDispatchProvider
 ]
 
 /**
