@@ -1,22 +1,23 @@
-# Contributing to BotArk
+# Contributing to This Fork (Sansi-34/botark)
 
-Thanks for helping make **BotArk** better! Whether you're fixing a UI bug, improving platform login/streaming stability, or adding a brand-new personal AI agent platform, contributions are very welcome.
+This repository is a customized fork of [BotArk](https://github.com/qybaihe/botark) (MIT licensed), maintained under **Sansi-34/botark**. Whether you're fixing a UI bug, improving Linux desktop support, stabilizing platform login/streaming, or adding a new agent platform, contributions are welcome.
 
 ---
 
 ## Quick Local Setup
 
 1. **Prerequisites**: Node.js `22.19+` (Node `24` recommended — matches [`.nvmrc`](.nvmrc) and CI).
-2. **Install & start hot reload**:
+2. **Clone this fork, install & start hot reload**:
 
 ```bash
-git clone https://github.com/qybaihe/botark.git
+git clone https://github.com/Sansi-34/botark.git
 cd botark
+git remote add upstream https://github.com/qybaihe/botark.git
 npm ci
 npm run dev
 ```
 
-3. **Before opening a Pull Request**, make sure all checks pass locally:
+3. **Before pushing changes or opening a Pull Request**, make sure checks pass locally:
 
 ```bash
 npm run typecheck
@@ -25,17 +26,28 @@ npm run test:e2e
 npm run build
 ```
 
+4. **Additional build & packaging scripts**:
+
+```bash
+npm run build:site  # Build the showcase website in site/
+npm run dist:linux  # Package Linux AppImage + deb
+npm run dist:win    # Package Windows installers
+npm run dist:mac    # Package macOS dmg + zip
+```
+
 ---
 
 ## Architecture at a Glance
 
 | Directory | Responsibility |
 | :--- | :--- |
-| `src/adapters/` | Renderer-side `PlatformAdapter` implementations (`meta-muse`, `grokbot`, `hark`, `dot`) and platform catalog |
-| `src/main/` | Electron main process: session partitions, login windows, Connect-RPC / Noise / SSE clients, proxy routing, and Keychain storage |
+| `src/adapters/` | Renderer-side `PlatformAdapter` implementations (`antigravity`, `cue`, `dot`, `dsbot`, `gemini`, `gemini-web`, `grokbot`, `hark`, `hermes`, `meta-muse`, `orca`) and platform catalog |
+| `src/main/` | Electron main process: session partitions, login windows, protocol clients, proxy routing, Keychain storage, MCP, mobile sync, and updater |
 | `src/preload/` | Minimal, strictly typed `window.electron` bridge (`contextIsolation: true`, `sandbox: true`) |
-| `src/shared/` | Shared IPC channel contracts and TypeScript types |
+| `src/shared/` | Shared IPC channel contracts, TypeScript types, and `ja`/`es`/`ko` localization dictionaries |
 | `src/renderer/` | React 19 + Tailwind CSS v4 + Zustand UI (Sidebar, ChatArea, Right-Side Workbench, Settings, Onboarding Guide) |
+| `tests/e2e/` | End-to-end integration tests run via `npm run test:e2e` |
+| `site/` | Static showcase website source built via `npm run build:site` |
 | `docs/` | Multi-language READMEs and wire-protocol reference docs for each platform |
 
 ---
