@@ -9,7 +9,7 @@ import {
 } from '@shared/dispatchMcp'
 import { nativeDisplayCopy } from '../nativeDisplayCopy'
 import { startCloudflaredQuickTunnel } from './cloudflaredTunnel'
-import { listGrokAgentsForAccounts, runDelegatedGrokTask } from './dispatchGrok'
+import { listAllDispatchAgents, runDelegatedTask } from './dispatchProviders'
 import {
   generateDispatchToken,
   hashDispatchToken,
@@ -223,10 +223,7 @@ async function confirmTaskDispatch(info: { agentName: string; task: string }): P
 
 async function listAllowedAgents(targets: readonly DispatchAgentTarget[]) {
   if (targets.length === 0) return []
-  const allowedKeys = new Set(targets.map((t) => `${t.accountId}:${t.agentId}`))
-  const accountIds = [...new Set(targets.map((t) => t.accountId))]
-  const agents = await listGrokAgentsForAccounts(accountIds)
-  return agents.filter((agent) => allowedKeys.has(`${agent.accountId}:${agent.agentId}`))
+  return listAllDispatchAgents(targets)
 }
 
 async function startConnectorInternal(
@@ -285,7 +282,7 @@ async function startConnectorInternal(
     getTokenHash: () => envTokenHash ?? config().tokenSha256,
     getAllowlist: () => config().allowedTargets,
     listAgents: listAllowedAgents,
-    runTask: runDelegatedGrokTask,
+    runTask: runDelegatedTask,
     shouldConfirmTask: () => config().confirmEachTask,
     confirmTask: confirmTaskDispatch,
     host: envCfg.host,
@@ -386,7 +383,7 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
       case 'getState':
         return stateView()
       case 'listAgents': {
-        const agents = await listGrokAgentsForAccounts()
+        const agents = await listAllDispatchAgents()
         return { ...stateView(), agents }
       }
       case 'setAllowlist': {

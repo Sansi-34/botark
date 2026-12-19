@@ -3,12 +3,16 @@ export const DISPATCH_MCP_CHANNEL = 'botark:dispatch-mcp'
 export const DISPATCH_DOT_INSTRUCTION =
   'When I ask you to delegate to a BotArk/Grok agent, call delegate_task with only the current task content.'
 
+export type DispatchPlatform = 'grok' | 'hermes' | 'gemini'
+
 export interface DispatchAgentTarget {
   accountId: string
   agentId: string
 }
 
 export interface DispatchGrokAgentOption {
+  /** Platform provider serving this agent (defaults to `grok` when omitted). */
+  platform?: DispatchPlatform
   accountId: string
   agentId: string
   /** Canonical MCP `agent_id` exposed by `list_agents`. */

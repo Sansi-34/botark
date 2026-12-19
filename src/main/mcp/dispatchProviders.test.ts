@@ -1,0 +1,175 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { DispatchAgentTarget } from '@shared/dispatchMcp'
+import { sanitizeDispatchTargets } from './dispatchStore'
+
+const mocks = vi.hoisted(() => ({
+  listGrokAgentsForAccounts: vi.fn(),
+  runDelegatedGrokTask: vi.fn(),
+  listHermesAccountRecords: vi.fn(),
+  sendHermesMessage: vi.fn(),
+  stopHermesRun: vi.fn(),
+  listGeminiAccountIds: vi.fn(),
+  loadGeminiCredentials: vi.fn(),
+  streamGeminiChat: vi.fn(),
+  stopGeminiRun: vi.fn()
+}))
+
+vi.mock('./dispatchGrok', () => ({
+  listGrokAgentsForAccounts: mocks.listGrokAgentsForAccounts,
+  runDelegatedGrokTask: mocks.runDelegatedGrokTask
+}))
+
+vi.mock('../hermes/hermesStore', () => ({
+  listHermesAccountRecords: mocks.listHermesAccountRecords,
+  hermesHandleFromUrl: (url: string, model?: string) => (model ? `${model}@host` : url)
+}))
+
+vi.mock('../hermes/hermesClient', () => ({
+  sendHermesMessage: mocks.sendHermesMessage,
+  stopHermesRun: mocks.stopHermesRun
+}))
+
+vi.mock('../gemini/geminiStore', () => ({
+  listAccounts: mocks.listGeminiAccountIds,
+  credentials: mocks.loadGeminiCredentials,
+  publicConfig: ({ apiKey: _secret, ...rest }: Record<string, unknown>) => rest
+}))
+
+vi.mock('../gemini/geminiClient', () => ({
+  streamChat: mocks.streamGeminiChat,
+  stopRun: mocks.stopGeminiRun
+}))
+
+import {
+  decodeProviderAccountId,
+  encodeProviderAccountId,
+  listAllDispatchAgents,
+  runDelegatedTask
+} from './dispatchProviders'
+
+describe('dispatchProviders', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.listGrokAgentsForAccounts.mockResolvedValue([])
+    mocks.listHermesAccountRecords.mockReturnValue([])
+    mocks.listGeminiAccountIds.mockReturnValue([])
+    mocks.stopHermesRun.mockResolvedValue(undefined)
+  })
+
+  it('encodes provider account IDs without colons so dispatchStore accepts them', () => {
+    const hermesId = encodeProviderAccountId('hermes', 'main-gw')
+    const geminiId = encodeProviderAccountId('gemini', 'prod-key')
+    expect(hermesId).toBe('hermes.main-gw')
+    expect(geminiId).toBe('gemini.prod-key')
+    expect(decodeProviderAccountId('hermes', hermesId)).toBe('main-gw')
+    expect(decodeProviderAccountId('gemini', geminiId)).toBe('prod-key')
+    expect(decodeProviderAccountId('hermes', geminiId)).toBeUndefined()
+
+    const sanitized = sanitizeDispatchTargets([
+      { accountId: hermesId, agentId: 'hermes' },
+      { accountId: geminiId, agentId: 'gemini' },
+      { accountId: 'grok-1', agentId: 'agent-1' }
+    ])
+    expect(sanitized).toHaveLength(3)
+  })
+
+  it('aggregates Grok, Hermes, and Gemini agents without leaking secrets and isolates provider failures', async () => {
+    mocks.listGrokAgentsForAccounts.mockRejectedValue(new Error('grok offline'))
+    mocks.listHermesAccountRecords.mockReturnValue([
+      {
+        accountId: 'gw-1',
+        baseUrl: 'https://hermes.example.com',
+        displayName: 'Ops Hermes',
+        model: 'hermes-4',
+        updatedAtMs: 1
+      }
+    ])
+    mocks.listGeminiAccountIds.mockReturnValue(['g-1', 'g-broken'])
+    mocks.loadGeminiCredentials.mockImplementation(async (id: string) => {
+      if (id === 'g-broken') throw new Error('decrypt failed')
+      return { apiKey: 'AIza-secret-must-not-leak', model: 'gemini-2.5-pro', baseUrl: 'https://generativelanguage.googleapis.com' }
+    })
+
+    const agents = await listAllDispatchAgents()
+    expect(agents).toHaveLength(2)
+    expect(agents[0]).toMatchObject({
+      platform: 'hermes',
+      accountId: 'hermes.gw-1',
+      agentId: 'hermes',
+      id: 'hermes.gw-1:hermes',
+      name: 'Ops Hermes'
+    })
+    expect(agents[1]).toMatchObject({
+      platform: 'gemini',
+      accountId: 'gemini.g-1',
+      agentId: 'gemini',
+      id: 'gemini.g-1:gemini',
+      name: 'Gemini gemini-2.5-pro'
+    })
+    expect(JSON.stringify(agents)).not.toContain('AIza-secret-must-not-leak')
+  })
+
+  it('filters mixed allowlists to only matching providers', async () => {
+    mocks.listGrokAgentsForAccounts.mockResolvedValue([
+      { accountId: 'acc-1', agentId: 'a1', id: 'acc-1:a1', name: 'Alpha', description: '', accountLabel: 'a' }
+    ])
+    mocks.listHermesAccountRecords.mockReturnValue([
+      { accountId: 'gw-1', baseUrl: 'https://h.example', displayName: 'H1', model: 'm1', updatedAtMs: 1 },
+      { accountId: 'gw-2', baseUrl: 'https://h2.example', displayName: 'H2', model: 'm2', updatedAtMs: 1 }
+    ])
+    const allowlist: DispatchAgentTarget[] = [
+      { accountId: 'acc-1', agentId: 'a1' },
+      { accountId: 'hermes.gw-2', agentId: 'hermes' }
+    ]
+
+    const listed = await listAllDispatchAgents(allowlist)
+    expect(listed.map((a) => a.id)).toEqual(['acc-1:a1', 'hermes.gw-2:hermes'])
+    expect(mocks.listGrokAgentsForAccounts).toHaveBeenCalledWith(['acc-1'])
+    expect(mocks.listGeminiAccountIds).not.toHaveBeenCalled()
+  })
+
+  it('routes delegated tasks to Grok, Hermes, and Gemini with stripped IDs and abort forwarding', async () => {
+    mocks.runDelegatedGrokTask.mockResolvedValue('grok reply')
+    mocks.sendHermesMessage.mockResolvedValue({ text: '  hermes reply  ', messageId: 'm1', sessionId: 's1' })
+    mocks.streamGeminiChat.mockResolvedValue({
+      sessionId: 'gs1',
+      message: { id: 'gm1', role: 'bot', text: '  gemini reply  ', createdAt: 1 }
+    })
+
+    const ac = new AbortController()
+    expect(await runDelegatedTask({ accountId: 'acc-1', agentId: 'a1' }, 't1', ac.signal)).toBe('grok reply')
+    expect(mocks.runDelegatedGrokTask).toHaveBeenCalledWith({ accountId: 'acc-1', agentId: 'a1' }, 't1', ac.signal)
+
+    expect(await runDelegatedTask({ accountId: 'hermes.gw-1', agentId: 'hermes' }, 't2', ac.signal)).toBe('hermes reply')
+    expect(mocks.sendHermesMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: 'gw-1',
+        text: 't2',
+        sessionKey: expect.stringMatching(/^dispatch-/)
+      })
+    )
+
+    expect(await runDelegatedTask({ accountId: 'gemini.g-1', agentId: 'gemini' }, 't3', ac.signal)).toBe('gemini reply')
+    expect(mocks.streamGeminiChat).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: 'g-1',
+        text: 't3',
+        conversationId: expect.stringMatching(/^dispatch:/)
+      }),
+      expect.any(Function)
+    )
+
+    let releaseHermes!: () => void
+    mocks.sendHermesMessage.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => {
+        releaseHermes = () => reject(new Error('cancelled'))
+      })
+    )
+    const abortCtrl = new AbortController()
+    const pending = runDelegatedTask({ accountId: 'hermes.gw-1', agentId: 'hermes' }, 'slow', abortCtrl.signal)
+    abortCtrl.abort()
+    expect(mocks.stopHermesRun).toHaveBeenCalledWith('gw-1', expect.stringMatching(/^dispatch_hermes_/))
+    releaseHermes()
+    await expect(pending).rejects.toThrow('Timed out waiting for the agent reply.')
+  })
+})

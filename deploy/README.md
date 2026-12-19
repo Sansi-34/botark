@@ -11,7 +11,8 @@
 2. **统一调度接口现状：**
    - 项目已内置基于 MCP Streamable HTTP 的调度服务端（`src/main/mcp/dispatchServer.ts`），提供 `list_agents`、`delegate_task`、`get_task_result` 三个工具，并使用 Bearer Token（SHA-256 哈希保存）鉴权。
    - **已在本 Fork 增强（常驻网关模式）：** 支持通过 `BOTARK_DISPATCH_AUTOSTART=1`、`BOTARK_DISPATCH_PERSISTENT=1`、`BOTARK_DISPATCH_PORT=18765`、`BOTARK_DISPATCH_TOKEN_SHA256=<64位哈希>` 开机常驻启动（默认仅监听 `127.0.0.1`、不启动临时公网隧道、关闭 15 分钟空闲自动关闭），并新增免鉴权存活探针 **`GET /healthz`**（不返回任何敏感信息，不重置空闲计时）。
-   - **当前仍有的限制：** 目前仅接通了 **Grok Bot**（`dispatchGrok.ts`），其他平台（Meta Muse、ChatGPT Dot、Hark、Hermes、Antigravity、Gemini 等）尚未全部接入 `dispatchServer`。
+   - **已在本 Fork 增强（多平台统一调度）：** 新增可插拔注册层 `src/main/mcp/dispatchProviders.ts`，目前统一接入 **Grok Bot**、**Hermes** 与 **Google Gemini (API)** 三大平台（使用 `hermes.<accountId>:hermes`、`gemini.<accountId>:gemini` 命名空间，保持原 Grok 目标 ID 100% 向后兼容；`list_agents` 会附带 `platform` 字段，单平台异常隔离且不暴露 API Key）。
+   - **后续可扩展：** 其余平台（Meta Muse、ChatGPT Dot、Hark、Antigravity、Gemini Web、Cue、DS Bot、Orca）可按同一 `DispatchProvider` 接口逐个接入。
    - **注意：** 上述常驻环境变量需使用基于本 Fork `main` 构建的安装包（`npm run dist:linux`）才会生效；若直接下载上游 `v0.22.1` `.deb`，则仍为桌面版默认行为。
 3. **合规与风控提示：**
    - 本仓库保留原项目 MIT 许可证（见根目录 `LICENSE`）。

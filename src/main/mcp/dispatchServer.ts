@@ -120,7 +120,8 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         agents: agents.map((agent) => ({
           id: agent.id,
           name: agent.name,
-          description: agent.description
+          description: agent.description,
+          ...(agent.platform ? { platform: agent.platform } : {})
         }))
       })
     }
@@ -179,7 +180,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         })
         .catch((error: unknown) => {
           const message = controller.signal.aborted
-            ? 'Timed out waiting for the Grok agent reply.'
+            ? 'Timed out waiting for the agent reply.'
             : error instanceof Error
               ? error.message
               : String(error)
@@ -276,13 +277,13 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
           {
             name: 'list_agents',
             description:
-              'List the BotArk / Grok Bot agents this connector is allowed to delegate tasks to. Returns { agents: [{ id, name, description }] }.',
+              'List the allowlisted BotArk agents (across Grok Bot, Hermes, and Gemini) this connector can delegate tasks to. Returns { agents: [{ id, name, description, platform? }] }.',
             inputSchema: { type: 'object', properties: {}, additionalProperties: false }
           },
           {
             name: 'delegate_task',
             description:
-              'Delegate one self-contained task to an allowlisted BotArk / Grok Bot agent in a fresh, isolated conversation. ' +
+              'Delegate one self-contained task to an allowlisted BotArk agent in a fresh, isolated conversation. ' +
               'Pass only the current task text in `task` (never forward chat history or private transcripts). ' +
               'Returns { task_id, status, result } when finished, or { task_id, status: "running" } if still working—poll get_task_result with that task_id.',
             inputSchema: {
