@@ -4,6 +4,8 @@ import type {
   DispatchGrokAgentOption,
   DispatchPlatform
 } from '@shared/dispatchMcp'
+import { cancelDotTurn, listDots, sendAndWatchDotRoomReply } from '../dot/dotClient'
+import { listStoredDotAccounts } from '../dot/dotAuth'
 import { streamChat as streamGeminiChat, stopRun as stopGeminiRun } from '../gemini/geminiClient'
 import {
   credentials as loadGeminiCredentials,
@@ -12,11 +14,20 @@ import {
 } from '../gemini/geminiStore'
 import { sendHermesMessage, stopHermesRun } from '../hermes/hermesClient'
 import { hermesHandleFromUrl, listHermesAccountRecords } from '../hermes/hermesStore'
+import { getPrimaryMuseManager } from '../muse/museIpc'
 import { listGrokAgentsForAccounts, runDelegatedGrokTask } from './dispatchGrok'
 import { canonicalDispatchAgentId } from './dispatchServer'
 
-const HERMES_ACCOUNT_PREFIX = 'hermes.'
-const GEMINI_ACCOUNT_PREFIX = 'gemini.'
+export type PrefixedDispatchPlatform = Exclude<DispatchPlatform, 'grok'>
+
+const PLATFORM_PREFIXES: Record<PrefixedDispatchPlatform, string> = {
+  hermes: 'hermes.',
+  gemini: 'gemini.',
+  dot: 'dot.',
+  muse: 'muse.'
+}
+
+const ALL_PREFIXES = Object.values(PLATFORM_PREFIXES)
 
 export interface DispatchProvider {
   readonly platform: DispatchPlatform
@@ -25,17 +36,15 @@ export interface DispatchProvider {
   runTask(target: DispatchAgentTarget, task: string, signal: AbortSignal): Promise<string>
 }
 
-export function encodeProviderAccountId(platform: Exclude<DispatchPlatform, 'grok'>, rawAccountId: string): string {
-  const clean = rawAccountId.trim()
-  const prefix = platform === 'hermes' ? HERMES_ACCOUNT_PREFIX : GEMINI_ACCOUNT_PREFIX
-  return `${prefix}${clean}`
+export function encodeProviderAccountId(platform: PrefixedDispatchPlatform, rawAccountId: string): string {
+  return `${PLATFORM_PREFIXES[platform]}${rawAccountId.trim()}`
 }
 
 export function decodeProviderAccountId(
-  platform: Exclude<DispatchPlatform, 'grok'>,
+  platform: PrefixedDispatchPlatform,
   encodedAccountId: string
 ): string | undefined {
-  const prefix = platform === 'hermes' ? HERMES_ACCOUNT_PREFIX : GEMINI_ACCOUNT_PREFIX
+  const prefix = PLATFORM_PREFIXES[platform]
   if (!encodedAccountId.startsWith(prefix)) return undefined
   const raw = encodedAccountId.slice(prefix.length).trim()
   return raw || undefined
@@ -61,10 +70,7 @@ function abortError(message: string): Error {
 export const grokDispatchProvider: DispatchProvider = {
   platform: 'grok',
   matchesTarget(target) {
-    return (
-      !target.accountId.startsWith(HERMES_ACCOUNT_PREFIX) &&
-      !target.accountId.startsWith(GEMINI_ACCOUNT_PREFIX)
-    )
+    return !ALL_PREFIXES.some((prefix) => target.accountId.startsWith(prefix))
   },
   async listAgents(targets) {
     const accountIds = targets
@@ -83,7 +89,7 @@ export const grokDispatchProvider: DispatchProvider = {
 export const hermesDispatchProvider: DispatchProvider = {
   platform: 'hermes',
   matchesTarget(target) {
-    return target.accountId.startsWith(HERMES_ACCOUNT_PREFIX)
+    return target.accountId.startsWith(PLATFORM_PREFIXES.hermes)
   },
   async listAgents(targets) {
     const records = listHermesAccountRecords()
@@ -139,7 +145,7 @@ export const hermesDispatchProvider: DispatchProvider = {
 export const geminiDispatchProvider: DispatchProvider = {
   platform: 'gemini',
   matchesTarget(target) {
-    return target.accountId.startsWith(GEMINI_ACCOUNT_PREFIX)
+    return target.accountId.startsWith(PLATFORM_PREFIXES.gemini)
   },
   async listAgents(targets) {
     const rawIds = listGeminiAccountIds()
@@ -161,7 +167,6 @@ export const geminiDispatchProvider: DispatchProvider = {
           description = `Google Gemini API · ${cfg.model}`
         }
       } catch {
-        /* skip unreadable credential records without failing other providers */
         continue
       }
       options.push({
@@ -210,10 +215,121 @@ export const geminiDispatchProvider: DispatchProvider = {
   }
 }
 
+export const dotDispatchProvider: DispatchProvider = {
+  platform: 'dot',
+  matchesTarget(target) {
+    return target.accountId.startsWith(PLATFORM_PREFIXES.dot)
+  },
+  async listAgents(targets) {
+    const accounts = listStoredDotAccounts()
+    const options: DispatchGrokAgentOption[] = []
+    for (const acc of accounts) {
+      if (!acc.accessToken) continue
+      const accountId = encodeProviderAccountId('dot', acc.accountId)
+      if (targets && !targets.some((t) => t.accountId === accountId)) continue
+      const accountLabel = acc.email?.trim() || acc.displayName?.trim() || acc.accountId
+      let profiles
+      try {
+        const listed = await listDots(acc.accountId)
+        profiles = listed.items
+      } catch {
+        continue
+      }
+      for (const profile of profiles) {
+        const dotId = profile.id?.trim()
+        if (!dotId || dotId.includes(':')) continue
+        options.push({
+          platform: 'dot',
+          accountId,
+          agentId: dotId,
+          id: canonicalDispatchAgentId(accountId, dotId),
+          name: profile.displayName?.trim() || 'ChatGPT Dot',
+          description: `ChatGPT Dot · persistent room (${accountLabel})`,
+          accountLabel
+        })
+      }
+    }
+    return filterToTargets(options, targets)
+  },
+  async runTask(target, task, signal) {
+    const rawAccountId = decodeProviderAccountId('dot', target.accountId)
+    if (!rawAccountId) throw new Error('Invalid Dot dispatch account ID')
+    signal.throwIfAborted()
+
+    const turnId = `dispatch_dot_${randomUUID()}`
+    const onAbort = (): void => {
+      void cancelDotTurn(rawAccountId, target.agentId, turnId).catch(() => undefined)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      const result = await sendAndWatchDotRoomReply(rawAccountId, {
+        dotId: target.agentId,
+        turnId,
+        text: task,
+        timeoutMs: 115_000
+      })
+      signal.throwIfAborted()
+      const parts = result.replies.map((msg) => msg.text?.trim() ?? '').filter(Boolean)
+      const text = parts.join('\n\n')
+      if (!text) throw new Error('The Dot agent did not return a text reply.')
+      return text
+    } catch (error) {
+      if (signal.aborted) throw abortError('Timed out waiting for the agent reply.')
+      throw error
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+}
+
+export const museDispatchProvider: DispatchProvider = {
+  platform: 'muse',
+  matchesTarget(target) {
+    return target.accountId.startsWith(PLATFORM_PREFIXES.muse)
+  },
+  async listAgents(targets) {
+    const manager = getPrimaryMuseManager()
+    if (!manager) return []
+    const options: DispatchGrokAgentOption[] = manager
+      .listActiveSessions()
+      .filter((session) => session.signedIn)
+      .map((session) => {
+        const accountId = encodeProviderAccountId('muse', session.accountId)
+        const agentId = 'muse'
+        const status = session.ready ? 'ready' : session.phaseDetail || 'connecting'
+        return {
+          platform: 'muse',
+          accountId,
+          agentId,
+          id: canonicalDispatchAgentId(accountId, agentId),
+          name: `Meta Muse (${session.accountId})`,
+          description: `Meta Muse · ${status}`,
+          accountLabel: session.accountId
+        }
+      })
+    return filterToTargets(options, targets)
+  },
+  async runTask(target, task, signal) {
+    const rawAccountId = decodeProviderAccountId('muse', target.accountId)
+    if (!rawAccountId) throw new Error('Invalid Muse dispatch account ID')
+    const manager = getPrimaryMuseManager()
+    if (!manager) throw new Error('Meta Muse session manager is not active on this server.')
+    signal.throwIfAborted()
+    try {
+      return await manager.sendIsolatedTextTurn(rawAccountId, task, signal)
+    } catch (error) {
+      if (signal.aborted) throw abortError('Timed out waiting for the agent reply.')
+      throw error
+    }
+  }
+}
+
 const BUILTIN_PROVIDERS: readonly DispatchProvider[] = [
   grokDispatchProvider,
   hermesDispatchProvider,
-  geminiDispatchProvider
+  geminiDispatchProvider,
+  dotDispatchProvider,
+  museDispatchProvider
 ]
 
 /**

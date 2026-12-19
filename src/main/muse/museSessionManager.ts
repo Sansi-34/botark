@@ -2042,6 +2042,57 @@ export class MuseSessionManager {
     return { ok: true }
   }
 
+  /** Snapshot of active Muse accounts for main-process dispatch discovery (no secrets). */
+  listActiveSessions(): Array<{ accountId: string; signedIn: boolean; ready: boolean; phaseDetail?: string }> {
+    return Array.from(this.sessions.values()).map((session) => ({
+      accountId: session.accountId,
+      signedIn: session.status.signedIn,
+      ready: session.status.ready,
+      ...(session.status.phaseDetail ? { phaseDetail: session.status.phaseDetail } : {})
+    }))
+  }
+
+  /**
+   * Run a single isolated text turn (using the `room-turn-*` prefix so direct chat
+   * session selection is never mutated) and return the assistant reply text.
+   */
+  async sendIsolatedTextTurn(accountId: string, text: string, signal: AbortSignal): Promise<string> {
+    signal.throwIfAborted()
+    const sendId = `dispatch_muse_${randomUUID()}`
+    const conversationId = `room-turn-dispatch-${randomUUID()}`
+    let sessionId: string | undefined
+    try {
+      const started = await this.startSession(accountId)
+      if (started.sessionId) sessionId = started.sessionId
+    } catch {
+      /* proceed without pre-allocated session_id; server allocates one for the turn */
+    }
+    signal.throwIfAborted()
+
+    const onAbort = (): void => {
+      void this.cancelChat(accountId, sessionId, sendId).catch(() => undefined)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      const raw = await this.rpc(
+        accountId,
+        'chat.stream',
+        {
+          items: [{ type: 'text', text }],
+          ...(sessionId ? { session_id: sessionId } : {})
+        },
+        conversationId,
+        sendId
+      )
+      signal.throwIfAborted()
+      const reply = extractReplyText(raw).trim()
+      if (!reply) throw new Error('The Muse agent did not return a text reply.')
+      return reply
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+
   async startSession(accountId: string): Promise<{ sessionId: string | null }> {
     const { signal } = this.generationFor(accountId).controller
     const raw = await this.rpc(accountId, 'session.start', { method: '/api/session/start', params: {} })

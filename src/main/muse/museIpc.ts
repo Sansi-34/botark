@@ -35,6 +35,10 @@ export function disposeAllMuseManagers(): void {
   managers.clear()
 }
 
+export function getPrimaryMuseManager(): MuseSessionManager | undefined {
+  return managers.values().next().value
+}
+
 function rebindNonMuseAccountStreams(accountId: string): void {
   rebindGrokAccountWatch(accountId)
   rebindDotAccountNetwork(accountId)

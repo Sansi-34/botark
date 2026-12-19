@@ -11,7 +11,26 @@ const mocks = vi.hoisted(() => ({
   listGeminiAccountIds: vi.fn(),
   loadGeminiCredentials: vi.fn(),
   streamGeminiChat: vi.fn(),
-  stopGeminiRun: vi.fn()
+  stopGeminiRun: vi.fn(),
+  listStoredDotAccounts: vi.fn(),
+  listDots: vi.fn(),
+  sendAndWatchDotRoomReply: vi.fn(),
+  cancelDotTurn: vi.fn(),
+  getPrimaryMuseManager: vi.fn()
+}))
+
+vi.mock('../dot/dotAuth', () => ({
+  listStoredDotAccounts: mocks.listStoredDotAccounts
+}))
+
+vi.mock('../dot/dotClient', () => ({
+  listDots: mocks.listDots,
+  sendAndWatchDotRoomReply: mocks.sendAndWatchDotRoomReply,
+  cancelDotTurn: mocks.cancelDotTurn
+}))
+
+vi.mock('../muse/museIpc', () => ({
+  getPrimaryMuseManager: mocks.getPrimaryMuseManager
 }))
 
 vi.mock('./dispatchGrok', () => ({
@@ -53,24 +72,35 @@ describe('dispatchProviders', () => {
     mocks.listGrokAgentsForAccounts.mockResolvedValue([])
     mocks.listHermesAccountRecords.mockReturnValue([])
     mocks.listGeminiAccountIds.mockReturnValue([])
+    mocks.listStoredDotAccounts.mockReturnValue([])
+    mocks.getPrimaryMuseManager.mockReturnValue(undefined)
     mocks.stopHermesRun.mockResolvedValue(undefined)
+    mocks.cancelDotTurn.mockResolvedValue({ ok: true })
   })
 
   it('encodes provider account IDs without colons so dispatchStore accepts them', () => {
     const hermesId = encodeProviderAccountId('hermes', 'main-gw')
     const geminiId = encodeProviderAccountId('gemini', 'prod-key')
+    const dotId = encodeProviderAccountId('dot', 'openai-1')
+    const museId = encodeProviderAccountId('muse', 'meta-1')
     expect(hermesId).toBe('hermes.main-gw')
     expect(geminiId).toBe('gemini.prod-key')
+    expect(dotId).toBe('dot.openai-1')
+    expect(museId).toBe('muse.meta-1')
     expect(decodeProviderAccountId('hermes', hermesId)).toBe('main-gw')
     expect(decodeProviderAccountId('gemini', geminiId)).toBe('prod-key')
+    expect(decodeProviderAccountId('dot', dotId)).toBe('openai-1')
+    expect(decodeProviderAccountId('muse', museId)).toBe('meta-1')
     expect(decodeProviderAccountId('hermes', geminiId)).toBeUndefined()
 
     const sanitized = sanitizeDispatchTargets([
       { accountId: hermesId, agentId: 'hermes' },
       { accountId: geminiId, agentId: 'gemini' },
+      { accountId: dotId, agentId: 'tbo-1' },
+      { accountId: museId, agentId: 'muse' },
       { accountId: 'grok-1', agentId: 'agent-1' }
     ])
-    expect(sanitized).toHaveLength(3)
+    expect(sanitized).toHaveLength(5)
   })
 
   it('aggregates Grok, Hermes, and Gemini agents without leaking secrets and isolates provider failures', async () => {
@@ -171,5 +201,68 @@ describe('dispatchProviders', () => {
     expect(mocks.stopHermesRun).toHaveBeenCalledWith('gw-1', expect.stringMatching(/^dispatch_hermes_/))
     releaseHermes()
     await expect(pending).rejects.toThrow('Timed out waiting for the agent reply.')
+  })
+
+  it('lists and routes ChatGPT Dot and Meta Muse safely with abort forwarding', async () => {
+    mocks.listStoredDotAccounts.mockReturnValue([
+      { accountId: 'd-1', accessToken: 'dot-secret-token', email: 'dot@example.com' },
+      { accountId: 'd-empty', accessToken: '' }
+    ])
+    mocks.listDots.mockResolvedValue({
+      items: [
+        { id: 'tbo-alpha', displayName: 'Work Dot' },
+        { id: 'bad:id', displayName: 'Invalid' }
+      ]
+    })
+    mocks.sendAndWatchDotRoomReply.mockResolvedValue({
+      roomId: 'room-1',
+      sentMessage: { id: 'u1', text: 'hi' },
+      replies: [{ id: 'b1', text: ' Dot part 1 ' }, { id: 'b2', text: 'Dot part 2' }]
+    })
+
+    const sendIsolatedTextTurn = vi.fn(async () => 'muse reply')
+    mocks.getPrimaryMuseManager.mockReturnValue({
+      listActiveSessions: () => [
+        { accountId: 'm-1', signedIn: true, ready: true },
+        { accountId: 'm-out', signedIn: false, ready: false }
+      ],
+      sendIsolatedTextTurn
+    })
+
+    const listed = await listAllDispatchAgents()
+    expect(listed.map((a) => a.id)).toEqual(['dot.d-1:tbo-alpha', 'muse.m-1:muse'])
+    expect(listed[0]).toMatchObject({ platform: 'dot', name: 'Work Dot' })
+    expect(listed[1]).toMatchObject({ platform: 'muse', name: 'Meta Muse (m-1)' })
+    expect(JSON.stringify(listed)).not.toContain('dot-secret-token')
+
+    const ac = new AbortController()
+    expect(await runDelegatedTask({ accountId: 'dot.d-1', agentId: 'tbo-alpha' }, 'check status', ac.signal))
+      .toBe('Dot part 1\n\nDot part 2')
+    expect(mocks.sendAndWatchDotRoomReply).toHaveBeenCalledWith(
+      'd-1',
+      expect.objectContaining({ dotId: 'tbo-alpha', text: 'check status', timeoutMs: 115_000 })
+    )
+
+    expect(await runDelegatedTask({ accountId: 'muse.m-1', agentId: 'muse' }, 'draft note', ac.signal))
+      .toBe('muse reply')
+    expect(sendIsolatedTextTurn).toHaveBeenCalledWith('m-1', 'draft note', ac.signal)
+
+    let releaseDot!: () => void
+    mocks.sendAndWatchDotRoomReply.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => {
+        releaseDot = () => reject(new Error('dot cancelled'))
+      })
+    )
+    const dotAbort = new AbortController()
+    const pendingDot = runDelegatedTask({ accountId: 'dot.d-1', agentId: 'tbo-alpha' }, 'slow', dotAbort.signal)
+    dotAbort.abort()
+    expect(mocks.cancelDotTurn).toHaveBeenCalledWith('d-1', 'tbo-alpha', expect.stringMatching(/^dispatch_dot_/))
+    releaseDot()
+    await expect(pendingDot).rejects.toThrow('Timed out waiting for the agent reply.')
+
+    mocks.getPrimaryMuseManager.mockReturnValue(undefined)
+    expect(await listAllDispatchAgents([{ accountId: 'muse.m-1', agentId: 'muse' }])).toEqual([])
+    await expect(runDelegatedTask({ accountId: 'muse.m-1', agentId: 'muse' }, 'hi', ac.signal))
+      .rejects.toThrow('Meta Muse session manager is not active')
   })
 })
