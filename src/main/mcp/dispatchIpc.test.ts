@@ -27,6 +27,11 @@ vi.mock('../grok/grokSandAuth', () => ({
 }))
 
 import {
+  hashDispatchToken
+} from './dispatchServer'
+import {
+  maybeStartDispatchConnectorFromEnv,
+  readDispatchServerEnvConfig,
   registerDispatchMcpIpc,
   resetDispatchMcpForTests,
   setDispatchIdleTimeoutMs,
@@ -128,5 +133,78 @@ describe('dispatch MCP IPC controller', () => {
 
     const revealed = await ipc({ op: 'revealToken' })
     expect(revealed.token).toBe(rotated.token)
+  })
+
+  it('parses server-mode env config safely and rejects invalid ports or short tokens', () => {
+    const defaults = readDispatchServerEnvConfig({})
+    expect(defaults).toEqual({
+      autostart: false,
+      persistent: false,
+      tunnel: false,
+      host: '127.0.0.1',
+      port: 0
+    })
+
+    const rawToken = 'super-secret-server-token-123456'
+    const custom = readDispatchServerEnvConfig({
+      BOTARK_DISPATCH_AUTOSTART: 'true',
+      BOTARK_DISPATCH_PERSISTENT: '1',
+      BOTARK_DISPATCH_HOST: '127.0.0.1',
+      BOTARK_DISPATCH_PORT: '18765',
+      BOTARK_DISPATCH_TOKEN: rawToken
+    })
+    expect(custom.autostart).toBe(true)
+    expect(custom.persistent).toBe(true)
+    expect(custom.tunnel).toBe(false)
+    expect(custom.port).toBe(18765)
+    expect(custom.tokenSha256).toBe(hashDispatchToken(rawToken))
+
+    const idleZero = readDispatchServerEnvConfig({
+      BOTARK_DISPATCH_IDLE_TIMEOUT_MS: '0',
+      BOTARK_DISPATCH_PORT: '99999',
+      BOTARK_DISPATCH_TOKEN: 'short'
+    })
+    expect(idleZero.persistent).toBe(true)
+    expect(idleZero.port).toBe(0)
+    expect(idleZero.tokenSha256).toBeUndefined()
+    expect(idleZero.tokenWarning).toBeTruthy()
+  })
+
+  it('autostarts persistently from env without closing on idle and refuses to start without a token', async () => {
+    expect(await maybeStartDispatchConnectorFromEnv({})).toBeNull()
+
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    const missingToken = await maybeStartDispatchConnectorFromEnv({
+      BOTARK_DISPATCH_AUTOSTART: '1',
+      BOTARK_DISPATCH_PERSISTENT: '1'
+    })
+    expect(missingToken?.runtime.running).toBe(false)
+    expect(missingToken?.runtime.error).toContain('BOTARK_DISPATCH_TOKEN_SHA256')
+
+    setDispatchIdleTimeoutMs(50)
+    const serverToken = 'server-mode-bearer-token-abcdef123456'
+    const started = await maybeStartDispatchConnectorFromEnv({
+      BOTARK_DISPATCH_AUTOSTART: '1',
+      BOTARK_DISPATCH_PERSISTENT: '1',
+      BOTARK_DISPATCH_TOKEN_SHA256: hashDispatchToken(serverToken)
+    })
+    expect(started?.runtime.running).toBe(true)
+    expect(started?.runtime.expiresAt).toBeUndefined()
+    expect(started?.token).toBeUndefined()
+
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    const stillRunning = await ipc({ op: 'getState' })
+    expect(stillRunning.runtime.running).toBe(true)
+    expect(stillRunning.runtime.expiresAt).toBeUndefined()
+
+    const healthUrl = started!.runtime.mcpUrl!.replace(/\/mcp$/, '/healthz')
+    expect((await fetch(healthUrl)).status).toBe(200)
+
+    const authCheck = await fetch(started!.runtime.mcpUrl!, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${serverToken}` },
+      body: '{}'
+    })
+    expect(authCheck.status).not.toBe(401)
   })
 })

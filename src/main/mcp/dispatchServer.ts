@@ -22,12 +22,17 @@ export interface DispatchServerDeps {
   registry?: DispatchTaskRegistry
   defaultWaitMs?: number
   maxWaitMs?: number
+  /** Listener host (defaults to loopback `127.0.0.1`). */
+  host?: string
+  /** Listener port (`0` picks an ephemeral free port). */
+  port?: number
   onActivity?: () => void
 }
 
 export interface RunningDispatchServer {
   readonly localUrl: string
   readonly mcpUrl: string
+  readonly healthUrl: string
   readonly port: number
   close(): Promise<void>
 }
@@ -101,6 +106,9 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
   const registry = deps.registry ?? new DispatchTaskRegistry()
   const maxWaitMs = deps.maxWaitMs ?? DISPATCH_MAX_WAIT_MS
   const defaultWaitMs = Math.min(maxWaitMs, deps.defaultWaitMs ?? DISPATCH_DEFAULT_WAIT_MS)
+  const host = deps.host?.trim() || LOOPBACK_HOST
+  const port = deps.port ?? 0
+  const startedAtMs = Date.now()
   const inFlight = new Map<string, AbortController>()
 
   const handleToolCall = async (name: string, args: Record<string, unknown>): Promise<CallToolResult> => {
@@ -212,6 +220,29 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
 
   const http: HttpServer = createServer((req, res) => {
     void (async () => {
+      const pathname = (req.url ?? '/').split('?')[0]?.replace(/\/+$/, '') || '/'
+      // Unauthenticated liveness probe for Docker/systemd/reverse proxies.
+      // Intentionally omits tokens, accounts, and allowlist details, and does not reset idle timers.
+      if (pathname === '/healthz') {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          writeJson(res, 405, { error: 'method_not_allowed' }, { Allow: 'GET, HEAD' })
+          return
+        }
+        const body = {
+          ok: true,
+          service: 'botark-dispatch',
+          uptime_ms: Math.max(0, Date.now() - startedAtMs),
+          in_flight: inFlight.size
+        }
+        if (req.method === 'HEAD') {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+          res.end()
+          return
+        }
+        writeJson(res, 200, body)
+        return
+      }
+
       if (req.headers.origin) {
         writeJson(res, 403, { error: 'forbidden' })
         return
@@ -222,7 +253,6 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       }
       deps.onActivity?.()
 
-      const pathname = (req.url ?? '/').split('?')[0]?.replace(/\/+$/, '') || '/'
       if (pathname !== '/mcp') {
         writeJson(res, 404, { error: 'not_found' })
         return
@@ -311,7 +341,7 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
   try {
     await new Promise<void>((resolve, reject) => {
       http.once('error', reject)
-      http.listen(0, LOOPBACK_HOST, resolve)
+      http.listen(port, host, resolve)
     })
   } catch (error) {
     http.close()
@@ -322,10 +352,12 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     http.close()
     throw new Error('Dispatch MCP listener unavailable')
   }
-  const localUrl = `http://${LOOPBACK_HOST}:${address.port}`
+  const urlHost = host.includes(':') ? `[${host}]` : host
+  const localUrl = `http://${urlHost}:${address.port}`
   return {
     localUrl,
     mcpUrl: `${localUrl}/mcp`,
+    healthUrl: `${localUrl}/healthz`,
     port: address.port,
     async close(): Promise<void> {
       for (const controller of inFlight.values()) controller.abort()

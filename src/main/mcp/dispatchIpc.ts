@@ -19,18 +19,82 @@ import {
 import { loadDispatchMcpConfig, sanitizeDispatchTargets, saveDispatchMcpConfig, type StoredDispatchMcpConfig } from './dispatchStore'
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000
+const LOOPBACK_HOST = '127.0.0.1'
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
+const MIN_ENV_TOKEN_LEN = 16
+
+export interface DispatchServerEnvConfig {
+  autostart: boolean
+  persistent: boolean
+  tunnel: boolean
+  host: string
+  port: number
+  /** Pre-hashed or in-memory SHA-256 digest derived from env; plaintext is never persisted or logged. */
+  tokenSha256?: string
+  /** Warning if an env token was supplied but rejected (e.g. too short). */
+  tokenWarning?: string
+}
+
+function isEnvTruthy(raw: string | undefined): boolean {
+  return Boolean(raw && /^(1|true|yes|on)$/i.test(raw.trim()))
+}
+
+export function readDispatchServerEnvConfig(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): DispatchServerEnvConfig {
+  const rawPort = env['BOTARK_DISPATCH_PORT']?.trim()
+  const parsedPort = rawPort ? Number.parseInt(rawPort, 10) : 0
+  const port =
+    Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65_535 && String(parsedPort) === rawPort
+      ? parsedPort
+      : 0
+  const host = env['BOTARK_DISPATCH_HOST']?.trim() || LOOPBACK_HOST
+  const rawIdle = env['BOTARK_DISPATCH_IDLE_TIMEOUT_MS']?.trim()
+  const persistent = isEnvTruthy(env['BOTARK_DISPATCH_PERSISTENT']) || rawIdle === '0'
+
+  let tokenSha256: string | undefined
+  let tokenWarning: string | undefined
+  const envHash = env['BOTARK_DISPATCH_TOKEN_SHA256']?.trim()
+  const envToken = env['BOTARK_DISPATCH_TOKEN']?.trim()
+  if (envHash) {
+    if (SHA256_HEX_RE.test(envHash)) {
+      tokenSha256 = envHash.toLowerCase()
+    } else {
+      tokenWarning = 'BOTARK_DISPATCH_TOKEN_SHA256 must be a 64-character hex SHA-256 digest; ignoring.'
+    }
+  } else if (envToken) {
+    if (envToken.length >= MIN_ENV_TOKEN_LEN) {
+      tokenSha256 = hashDispatchToken(envToken)
+    } else {
+      tokenWarning = `BOTARK_DISPATCH_TOKEN must be at least ${MIN_ENV_TOKEN_LEN} characters; ignoring.`
+    }
+  }
+
+  return {
+    autostart: isEnvTruthy(env['BOTARK_DISPATCH_AUTOSTART']),
+    persistent,
+    tunnel: isEnvTruthy(env['BOTARK_DISPATCH_TUNNEL']),
+    host,
+    port,
+    ...(tokenSha256 ? { tokenSha256 } : {}),
+    ...(tokenWarning ? { tokenWarning } : {})
+  }
+}
 
 interface ActiveConnector {
   server: RunningDispatchServer
   tunnel: ChildProcessByStdio<null, Readable, Readable> | null
   mcpUrl: string
-  expiresAt: number
+  persistent: boolean
+  expiresAt?: number
   idleTimer: ReturnType<typeof setTimeout> | null
 }
 
 let cachedConfig: StoredDispatchMcpConfig | undefined
 /** Kept only in main-process memory for the current session so the user can copy it; never logged or written to disk. */
 let sessionToken: string | undefined
+/** Optional SHA-256 hash supplied via env vars for server-mode operation (kept in memory only). */
+let envTokenHash: string | undefined
 let active: ActiveConnector | undefined
 let pendingStart: Promise<DispatchMcpStateView> | undefined
 let currentOwner: (() => BrowserWindow | null) | null = null
@@ -65,14 +129,19 @@ function ensureSessionToken(): string {
 
 function touchConnector(): void {
   if (!active) return
-  if (active.idleTimer) clearTimeout(active.idleTimer)
-  if (idleTimeoutMs > 0) {
-    active.expiresAt = Date.now() + idleTimeoutMs
-    active.idleTimer = setTimeout(() => {
-      void stopDispatchConnector()
-    }, idleTimeoutMs)
-    active.idleTimer.unref?.()
+  if (active.idleTimer) {
+    clearTimeout(active.idleTimer)
+    active.idleTimer = null
   }
+  if (active.persistent || idleTimeoutMs <= 0) {
+    active.expiresAt = undefined
+    return
+  }
+  active.expiresAt = Date.now() + idleTimeoutMs
+  active.idleTimer = setTimeout(() => {
+    void stopDispatchConnector()
+  }, idleTimeoutMs)
+  active.idleTimer.unref?.()
 }
 
 function stateView(opts: { includeToken?: boolean; error?: string } = {}): DispatchMcpStateView {
@@ -81,15 +150,16 @@ function stateView(opts: { includeToken?: boolean; error?: string } = {}): Dispa
     config: {
       allowedTargets: cfg.allowedTargets,
       confirmEachTask: cfg.confirmEachTask,
-      hasToken: Boolean(cfg.tokenSha256),
+      hasToken: Boolean(envTokenHash || cfg.tokenSha256),
       ...(cfg.tokenCreatedAtMs ? { tokenCreatedAtMs: cfg.tokenCreatedAtMs } : {})
     },
     runtime: {
       running: Boolean(active),
-      ...(active ? { mcpUrl: active.mcpUrl, expiresAt: active.expiresAt } : {}),
+      ...(active ? { mcpUrl: active.mcpUrl } : {}),
+      ...(active?.expiresAt !== undefined ? { expiresAt: active.expiresAt } : {}),
       ...(opts.error ? { error: opts.error } : {})
     },
-    ...(opts.includeToken && sessionToken ? { token: sessionToken } : {})
+    ...(opts.includeToken && sessionToken && !envTokenHash ? { token: sessionToken } : {})
   }
 }
 
@@ -159,8 +229,15 @@ async function listAllowedAgents(targets: readonly DispatchAgentTarget[]) {
   return agents.filter((agent) => allowedKeys.has(`${agent.accountId}:${agent.agentId}`))
 }
 
-async function startConnectorInternal(owner: BrowserWindow): Promise<DispatchMcpStateView> {
+async function startConnectorInternal(
+  owner: BrowserWindow | null,
+  options: { envConfig?: DispatchServerEnvConfig; headless?: boolean } = {}
+): Promise<DispatchMcpStateView> {
   const cfg = config()
+  const envCfg = options.envConfig ?? readDispatchServerEnvConfig()
+  const useTunnel = options.headless ? envCfg.tunnel : tunnelEnabled
+  const persistent = envCfg.persistent || idleTimeoutMs <= 0
+
   if (cfg.allowedTargets.length === 0) {
     return stateView({
       error: nativeDisplayCopy(
@@ -171,11 +248,16 @@ async function startConnectorInternal(owner: BrowserWindow): Promise<DispatchMcp
   }
   if (active) {
     touchConnector()
-    ensureSessionToken()
-    return stateView({ includeToken: true })
+    if (!envTokenHash) ensureSessionToken()
+    return stateView({ includeToken: !envTokenHash })
   }
 
-  if (tunnelEnabled) {
+  if (useTunnel && !options.headless) {
+    if (!owner) {
+      return stateView({
+        error: nativeDisplayCopy('已取消开启跨平台调度连接器。', 'Connector setup was canceled.')
+      })
+    }
     const approved = await confirmPublicTunnel(owner, cfg.allowedTargets.length)
     if (!approved) {
       return stateView({
@@ -184,20 +266,36 @@ async function startConnectorInternal(owner: BrowserWindow): Promise<DispatchMcp
     }
   }
 
-  ensureSessionToken()
+  if (envCfg.tokenSha256) {
+    envTokenHash = envCfg.tokenSha256
+  } else if (!options.headless || !cfg.tokenSha256) {
+    if (options.headless) {
+      envTokenHash = undefined
+      return stateView({
+        error: 'Set BOTARK_DISPATCH_TOKEN_SHA256 (or configure a token in Settings) before enabling headless autostart.'
+      })
+    }
+    envTokenHash = undefined
+    ensureSessionToken()
+  } else {
+    envTokenHash = undefined
+  }
+
   const server = await startDispatchMcpServer({
-    getTokenHash: () => config().tokenSha256,
+    getTokenHash: () => envTokenHash ?? config().tokenSha256,
     getAllowlist: () => config().allowedTargets,
     listAgents: listAllowedAgents,
     runTask: runDelegatedGrokTask,
     shouldConfirmTask: () => config().confirmEachTask,
     confirmTask: confirmTaskDispatch,
+    host: envCfg.host,
+    port: envCfg.port,
     onActivity: touchConnector
   })
 
   let tunnel: ChildProcessByStdio<null, Readable, Readable> | null = null
   let mcpUrl = server.mcpUrl
-  if (tunnelEnabled) {
+  if (useTunnel) {
     try {
       const handle = await startCloudflaredQuickTunnel(server.localUrl)
       tunnel = handle.proc
@@ -212,7 +310,8 @@ async function startConnectorInternal(owner: BrowserWindow): Promise<DispatchMcp
     server,
     tunnel,
     mcpUrl,
-    expiresAt: Date.now() + idleTimeoutMs,
+    persistent,
+    ...(persistent ? {} : { expiresAt: Date.now() + idleTimeoutMs }),
     idleTimer: null
   }
   active = connector
@@ -220,7 +319,44 @@ async function startConnectorInternal(owner: BrowserWindow): Promise<DispatchMcp
     if (active === connector) void stopDispatchConnector()
   })
   touchConnector()
-  return stateView({ includeToken: true })
+  return stateView({ includeToken: !envTokenHash })
+}
+
+/**
+ * Start the dispatch MCP server automatically in Linux server / headless deployments
+ * when `BOTARK_DISPATCH_AUTOSTART=1` is set. Defaults to loopback-only with no tunnel.
+ */
+export async function maybeStartDispatchConnectorFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): Promise<DispatchMcpStateView | null> {
+  const envCfg = readDispatchServerEnvConfig(env)
+  if (envCfg.tokenWarning) {
+    console.warn(`[dispatch] ${envCfg.tokenWarning}`)
+  }
+  if (!envCfg.autostart) return null
+  if (pendingStart) return pendingStart
+
+  const run = startConnectorInternal(currentOwner?.() ?? null, { envConfig: envCfg, headless: true })
+    .then((view) => {
+      if (view.runtime.running && active) {
+        console.info(
+          `[dispatch] listening on ${active.mcpUrl} (health: ${active.server.healthUrl}, persistent=${active.persistent})`
+        )
+      } else if (view.runtime.error) {
+        console.warn(`[dispatch] autostart skipped: ${view.runtime.error}`)
+      }
+      return view
+    })
+    .catch((error: unknown) => {
+      const msg = error instanceof Error ? error.message : String(error)
+      console.error(`[dispatch] autostart failed: ${msg}`)
+      return stateView({ error: msg })
+    })
+    .finally(() => {
+      if (pendingStart === run) pendingStart = undefined
+    })
+  pendingStart = run
+  return run
 }
 
 export async function stopDispatchConnector(): Promise<void> {
@@ -263,11 +399,13 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         return stateView()
       }
       case 'revealToken': {
+        if (envTokenHash) return stateView({ includeToken: false })
         const cfg = config()
         const matches = sessionToken && cfg.tokenSha256 && hashDispatchToken(sessionToken) === cfg.tokenSha256
         return stateView({ includeToken: Boolean(matches) })
       }
       case 'rotateToken': {
+        envTokenHash = undefined
         const token = generateDispatchToken()
         persist({ ...config(), tokenSha256: hashDispatchToken(token), tokenCreatedAtMs: Date.now() })
         sessionToken = token
@@ -303,4 +441,5 @@ export function setDispatchIdleTimeoutMs(ms: number): void {
 export function resetDispatchMcpForTests(): void {
   cachedConfig = undefined
   sessionToken = undefined
+  envTokenHash = undefined
 }

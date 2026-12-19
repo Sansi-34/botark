@@ -288,4 +288,37 @@ describe('dispatch MCP HTTP server', () => {
     expect(confirmTask).toHaveBeenCalledTimes(1)
     expect(parseToolJson(allowed)['status']).toBe('completed')
   })
+
+  it('serves unauthenticated GET/HEAD /healthz without triggering onActivity and supports fixed ports', async () => {
+    const token = generateDispatchToken()
+    const onActivity = vi.fn()
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [],
+      listAgents: async () => [],
+      runTask: async () => 'ok',
+      host: '127.0.0.1',
+      port: 0,
+      onActivity
+    })
+
+    expect(server.healthUrl).toBe(`${server.localUrl}/healthz`)
+    const res = await fetch(server.healthUrl)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body['ok']).toBe(true)
+    expect(body['service']).toBe('botark-dispatch')
+    expect(typeof body['uptime_ms']).toBe('number')
+    expect(body['in_flight']).toBe(0)
+    expect(JSON.stringify(body)).not.toContain(token)
+
+    const headRes = await fetch(server.healthUrl, { method: 'HEAD' })
+    expect(headRes.status).toBe(200)
+
+    const postRes = await fetch(server.healthUrl, { method: 'POST' })
+    expect(postRes.status).toBe(405)
+    expect(postRes.headers.get('allow')).toBe('GET, HEAD')
+
+    expect(onActivity).not.toHaveBeenCalled()
+  })
 })

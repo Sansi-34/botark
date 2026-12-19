@@ -10,9 +10,9 @@
 1. **当前可立即实现的形态：** 使用 `Xvfb`（虚拟显示）+ `Fluxbox` + `dbus-run-session` 在 Linux 服务器常驻运行 BotArk，通过 **SSH 端口转发 + noVNC** 完成首次账号登录，数据持久化到 `/data/botark`（或 `/var/lib/botark`）。
 2. **统一调度接口现状：**
    - 项目已内置基于 MCP Streamable HTTP 的调度服务端（`src/main/mcp/dispatchServer.ts`），提供 `list_agents`、`delegate_task`、`get_task_result` 三个工具，并使用 Bearer Token（SHA-256 哈希保存）鉴权。
-   - **限制 1：** 目前仅接通了 **Grok Bot**（`dispatchGrok.ts`），其他平台（Meta Muse、ChatGPT Dot、Hark、Hermes、Antigravity、Gemini 等）尚未全部接入 `dispatchServer`。
-   - **限制 2：** 调度连接器默认绑定 `127.0.0.1`，且默认有 **15 分钟空闲自动关闭**（`src/main/mcp/dispatchIpc.ts` 的 `DEFAULT_IDLE_TIMEOUT_MS`）。
-   - **后续路线：** 下一步可在此 Fork 中继续实现“常驻模式开关 + 多平台调度注册层 + `/healthz` 与可选 REST 接口”。
+   - **已在本 Fork 增强（常驻网关模式）：** 支持通过 `BOTARK_DISPATCH_AUTOSTART=1`、`BOTARK_DISPATCH_PERSISTENT=1`、`BOTARK_DISPATCH_PORT=18765`、`BOTARK_DISPATCH_TOKEN_SHA256=<64位哈希>` 开机常驻启动（默认仅监听 `127.0.0.1`、不启动临时公网隧道、关闭 15 分钟空闲自动关闭），并新增免鉴权存活探针 **`GET /healthz`**（不返回任何敏感信息，不重置空闲计时）。
+   - **当前仍有的限制：** 目前仅接通了 **Grok Bot**（`dispatchGrok.ts`），其他平台（Meta Muse、ChatGPT Dot、Hark、Hermes、Antigravity、Gemini 等）尚未全部接入 `dispatchServer`。
+   - **注意：** 上述常驻环境变量需使用基于本 Fork `main` 构建的安装包（`npm run dist:linux`）才会生效；若直接下载上游 `v0.22.1` `.deb`，则仍为桌面版默认行为。
 3. **合规与风控提示：**
    - 本仓库保留原项目 MIT 许可证（见根目录 `LICENSE`）。
    - 将消费级网页版 AI 账号放在机房服务器运行可能触发风控（验证码、异常登录或封禁），请优先评估官方 API 并遵守各平台服务条款。
@@ -68,6 +68,9 @@ docker compose logs --tail=100 botark
 # 备份持久化数据卷（包含登录态与加密库，注意保密）
 docker run --rm -v deploy_botark-data:/data -v "$(pwd)":/backup ubuntu:24.04 \
   tar czf /backup/botark-data-$(date +%F).tar.gz -C /data .
+
+# 常驻调度网关存活检查（启用 BOTARK_DISPATCH_AUTOSTART=1 后）
+curl -fsS http://127.0.0.1:18765/healthz
 
 # 升级 BotArk 版本（修改 .env 中 BOTARK_VERSION 或 BOTARK_DEB_URL 后）
 docker compose build --no-cache
