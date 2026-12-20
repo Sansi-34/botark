@@ -1,14 +1,17 @@
 > [!NOTE]
-> **Custom Fork — [Sansi-34/botark](https://github.com/Sansi-34/botark)**（基于 MIT 开源项目 [qybaihe/botark](https://github.com/qybaihe/botark) 二次开发，重点面向 **Linux 部署运维与统一多 Agent 调度**）
+> **BotArk Linux 服务器与统一调度版 — [Sansi-34/botark](https://github.com/Sansi-34/botark)**
 >
-> 当前分支已包含以下改进：
-> - **Linux 服务器部署与运维套件（[`deploy/`](deploy/) · [部署运维指南](deploy/README.md)）**：提供 `Dockerfile`、`docker-compose.yml`（Xvfb + Fluxbox + 仅限回环的 noVNC）、`systemd` 服务模板与 `.env.example`，支持安全首次登录、持久化卷备份与版本升级
-> - **常驻 MCP / REST 调度网关增强**：支持 `BOTARK_DISPATCH_AUTOSTART`、`BOTARK_DISPATCH_PERSISTENT`（关闭 15 分钟空闲自动关闭）、固定端口/监听地址与 `BOTARK_DISPATCH_TOKEN_SHA256`，新增免鉴权存活探针 `GET /healthz` 及 REST 接口（`GET /api/agents`、`POST /api/tasks`、`GET /api/tasks/:id`），并通过可插拔注册层统一调度 **Grok Bot + Hermes + Gemini (API) + ChatGPT Dot + Meta Muse**
-> - **一键 Linux 打包发布工作流（[`linux-release.yml`](.github/workflows/linux-release.yml)）**：仅构建 Linux `AppImage` + `.deb` + `latest-linux.yml` + `SHA256SUMS.txt`，支持 Actions 手动运行或推送 `linux-v*` 标签发布到本 Fork 的 Release
-> - **Linux AppImage 便携模式修复**：支持读取 `APPIMAGE` 环境变量定位 `.AppImage` 同目录的 `BotArkData/` 或 `.botark-portable` 标记（上游 PR [#186](https://github.com/qybaihe/botark/pull/186)）
-> - **Linux `.deb` 自动更新降级**：仅在 `APPIMAGE` 运行时启用原地自动安装，`.deb` 等安装方式自动降级为打开 Release 页手动下载
-> - **跨平台 `cloudflared` 安装指引**：补充 Windows（`winget`）与 Linux（`apt`/`.deb`/`.rpm`/二进制）安装提示（同步更新 `zh`/`ja`/`es`/`ko` 词典）
-> - **完善 [CONTRIBUTING.md](CONTRIBUTING.md)**：补齐全部 11 个平台适配器目录、`tests/e2e/`、`site/` 及 `dist:linux` 等打包命令，克隆地址指向本 Fork
+> 基于 MIT 开源项目 [qybaihe/botark](https://github.com/qybaihe/botark) 维护的定制分支，专注于 **Linux 服务器部署运维** 与 **单入口常驻多 Agent 统一调度（MCP + REST API）**，让你用一个主控 Agent 统一管理与调度多个平台的 AI 资源。
+>
+> **核心增强**
+> - **服务器部署与运维套件（[`deploy/`](deploy/) · [中文指南](deploy/README.md)）**：`Dockerfile`、`docker-compose.yml`（Xvfb + Fluxbox + 仅限回环的 noVNC）、`systemd` 模板与 `.env.example`
+> - **常驻统一调度网关（MCP + REST）**：支持 `BOTARK_DISPATCH_AUTOSTART`、`BOTARK_DISPATCH_PERSISTENT`、固定地址/端口、`BOTARK_DISPATCH_TOKEN_SHA256`、免鉴权存活探针 `GET /healthz`，以及 REST 接口（`GET /api/agents`、`POST /api/tasks`、`GET /api/tasks/:id`）
+> - **5 大平台统一注册层**：支持 **Grok Bot**、**Hermes**、**Google Gemini (API)**、**ChatGPT Dot** 与 **Meta Muse**
+> - **一键 Linux 打包发布（[`linux-release.yml`](.github/workflows/linux-release.yml)）**：快速构建 `.deb`、`.AppImage`、`latest-linux.yml` 与 `SHA256SUMS.txt` · [下载最新定制版 `linux-v0.22.1-custom.3`](https://github.com/Sansi-34/botark/releases/tag/linux-v0.22.1-custom.3)
+>
+> **已回馈并合入上游的 PR**：[#186](https://github.com/qybaihe/botark/pull/186)（Linux AppImage 便携模式与 `.deb` 自动更新降级）· [#193](https://github.com/qybaihe/botark/pull/193)（跨平台 `cloudflared` 安装指引）· [#213](https://github.com/qybaihe/botark/pull/213)（常驻 MCP 网关与 `/healthz`）
+>
+> *保留原项目 [LICENSE](LICENSE)（MIT）及上游文档见下方。*
 
 <div align="center">
 
