@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { app, safeStorage } from 'electron'
 import { createMutex } from '@shared/proxyPool'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
+import { rejectLinuxBasicTextBackend } from '../safeStorageGuard'
 
 const STORE_FILE = 'hermes-accounts.json'
 const withStoreLock = createMutex()
@@ -116,6 +117,7 @@ function isEncryptionAvailable(): boolean {
 }
 
 function encryptApiKey(secret: string): string {
+  rejectLinuxBasicTextBackend(safeStorage)
   if (!isEncryptionAvailable()) {
     throw new Error('系统钥匙串加密（safeStorage）当前不可用，已拒绝明文保存 Hermes API Key')
   }

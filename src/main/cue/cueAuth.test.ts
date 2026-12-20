@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -5,13 +6,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearCueAccountAuth, loadCueTokens, parseAnyCueCredentialInput, persistCueTokens } from './cueAuth'
 import { callCueApi, mapCueMembershipQuota } from './cueClient'
 
-const fixture = vi.hoisted(() => ({ path: '' }))
+const fixture = vi.hoisted(() => ({
+  path: '',
+  backend: 'gnome_libsecret' as string,
+  encrypt: vi.fn((value: string) => Buffer.from(`enc:${value}`, 'utf8'))
+}))
 vi.mock('electron', () => ({
   app: { getPath: () => fixture.path },
   safeStorage: {
     isEncryptionAvailable: () => true,
-    encryptString: (value: string) => Buffer.from(value),
-    decryptString: (value: Buffer) => value.toString()
+    getSelectedStorageBackend: () => fixture.backend,
+    encryptString: fixture.encrypt,
+    decryptString: (value: Buffer) => {
+      const raw = value.toString()
+      if (!raw.startsWith('enc:')) throw new Error('bad ciphertext')
+      return raw.slice(4)
+    }
   }
 }))
 vi.mock('./cueDeviceId', () => ({ getOrCreateCueDeviceId: () => 'device' }))
@@ -61,10 +71,25 @@ describe('Cue multi-account credential parser & quota mapper', () => {
 })
 
 describe('Cue credential revision', () => {
-  beforeEach(async () => { fixture.path = await mkdtemp(join(tmpdir(), 'cue-auth-test-')) })
+  beforeEach(async () => {
+    fixture.path = await mkdtemp(join(tmpdir(), 'cue-auth-test-'))
+    fixture.backend = 'gnome_libsecret'
+    fixture.encrypt.mockClear()
+  })
   afterEach(async () => {
     await clearCueAccountAuth('*')
     await rm(fixture.path, { recursive: true, force: true })
+  })
+
+  it('refuses to persist Cue tokens under the Linux basic_text backend with Secret Service guidance', async () => {
+    fixture.backend = 'basic_text'
+    await expect(
+      persistCueTokens('cue-linux', { authKind: 'oauth', accessToken: 'CUE_PLAINTEXT_MUST_NOT_HIT_DISK' })
+    ).rejects.toThrow(/Secret Service|gnome-keyring|KWallet/)
+    expect(fixture.encrypt).not.toHaveBeenCalled()
+    const file = join(fixture.path, 'cue-tokens.json')
+    expect(existsSync(file) ? readFileSync(file, 'utf8') : '').not.toContain('CUE_PLAINTEXT_MUST_NOT_HIT_DISK')
+    expect(await loadCueTokens('cue-linux')).toBeNull()
   })
 
   it.each(['replace', 'clear'])('does not commit a refresh after %s', async (action) => {

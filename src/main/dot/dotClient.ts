@@ -131,6 +131,8 @@ export interface DotApiRequestOptions {
   multipartBody?: FormData
   headers?: Record<string, string>
   signal?: AbortSignal
+  /** Opt a non-GET request into retries on ambiguous network/5xx failures. */
+  idempotent?: boolean
 }
 
 export function parseDotRetryAfterMs(headers: Headers): number | undefined {
@@ -200,7 +202,12 @@ export async function callDotApi<T = unknown>(
     })
   }
 
-  const maxAttempts = method === 'GET' ? 3 : 2
+  // A non-idempotent write that timed out or failed mid-flight may already have
+  // landed (e.g. POST /tbo creating a Dot). DELETE is idempotent on the server,
+  // so allow one retry only after a definite pre-execution status (429/502/503/504),
+  // never after an ambiguous network or timeout failure.
+  const maxAttempts = method === 'GET' ? 3 : opts.idempotent || method === 'DELETE' ? 2 : 1
+  const retryOnNetworkError = method === 'GET' || Boolean(opts.idempotent)
   let res: Response | undefined
   let lastErr: unknown
   let retryAfterMs: number | undefined
@@ -241,7 +248,13 @@ export async function callDotApi<T = unknown>(
       break
     } catch (err) {
       lastErr = err
-      if (signal?.aborted || isDotUnauthorized(err) || revision !== getDotCredentialRevision(accountId) || attempt + 1 >= maxAttempts) throw err
+      if (
+        signal?.aborted ||
+        isDotUnauthorized(err) ||
+        revision !== getDotCredentialRevision(accountId) ||
+        !retryOnNetworkError ||
+        attempt + 1 >= maxAttempts
+      ) throw err
     }
   }
   if (!res) {
@@ -376,10 +389,11 @@ export async function getDot(accountId: string, dotId: string, signal?: AbortSig
   return normalizeDotProfile(raw)
 }
 
-export async function deleteDot(accountId: string, dotId: string): Promise<unknown> {
+export async function deleteDot(accountId: string, dotId: string, signal?: AbortSignal): Promise<unknown> {
   const result = await callDotApi(accountId, {
     method: 'DELETE',
-    path: `/tbo/${encodeURIComponent(dotId)}`
+    path: `/tbo/${encodeURIComponent(dotId)}`,
+    signal
   })
   if (getStoredDotAccount(accountId)?.activeDotId === dotId) {
     patchStoredDotAccount(accountId, { activeDotId: undefined, roomId: undefined, threadId: undefined })
@@ -492,7 +506,8 @@ export async function pauseDotRuntime(accountId: string, dotId?: string): Promis
   return callDotApi(accountId, {
     method: 'POST',
     path: `/tbo/${encodeURIComponent(targetDotId)}/runtime/pause`,
-    body: {}
+    body: {},
+    idempotent: true
   })
 }
 
@@ -503,7 +518,8 @@ export async function resumeDotRuntime(accountId: string, dotId?: string): Promi
   return callDotApi(accountId, {
     method: 'POST',
     path: `/tbo/${encodeURIComponent(targetDotId)}/runtime/resume`,
-    body: {}
+    body: {},
+    idempotent: true
   })
 }
 
@@ -527,7 +543,8 @@ export async function cancelDotTurn(accountId: string, dotId?: string, turnId?: 
         method: 'POST',
         path: `/tbo/${encodeURIComponent(targetDotId)}/runtime/pause`,
         body: {},
-        signal
+        signal,
+        idempotent: true
       })
       await delayDotRequest(600, undefined, { signal })
       requireCredentialRevision(accountId, revision)
@@ -535,7 +552,8 @@ export async function cancelDotTurn(accountId: string, dotId?: string, turnId?: 
         method: 'POST',
         path: `/tbo/${encodeURIComponent(targetDotId)}/runtime/resume`,
         body: {},
-        signal
+        signal,
+        idempotent: true
       })
     } catch {
       /* A failed interrupt should not block the next turn. */
@@ -788,7 +806,10 @@ export async function triggerRoomLivePush(accountId: string, roomId: string): Pr
       redirect: 'error',
       signal: ac.signal
     })
-    if (!res.ok || !res.body) return
+    if (!res.ok || !res.body) {
+      void res.body?.cancel().catch(() => undefined)
+      return
+    }
     const splitter = new LineSplitter(1024 * 1024)
     const decoder = new TextDecoder()
     const processLine = (line: string) => {
@@ -971,6 +992,7 @@ async function sendRoomMessage(
     method: 'POST',
     path: `/messaging/rooms/${encodeURIComponent(roomId)}/messages`,
     signal: opts.signal,
+    idempotent: true,
     body: {
       content: {
         text: wireText,
@@ -1952,10 +1974,11 @@ export async function createDotPage(
   })
 }
 
-export async function deleteDotPage(accountId: string, pageId: string): Promise<unknown> {
+export async function deleteDotPage(accountId: string, pageId: string, signal?: AbortSignal): Promise<unknown> {
   return callDotApi(accountId, {
     method: 'DELETE',
-    path: `/pages/${encodeURIComponent(pageId)}`
+    path: `/pages/${encodeURIComponent(pageId)}`,
+    signal
   })
 }
 

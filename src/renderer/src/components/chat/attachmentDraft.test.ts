@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createAttachmentDraft } from './attachmentDraft'
+import { usePrefsStore } from '@/store/prefsStore'
+import * as attachmentDraftModule from './attachmentDraft'
+
+const { createAttachmentDraft } = attachmentDraftModule
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createElement } from 'react'
 import { createInlineLinkScanner, MarkdownText } from './MarkdownText'
@@ -96,6 +99,69 @@ describe('attachment drafts', () => {
     const draft = createAttachmentDraft(() => undefined)
     await draft.add([new File([bytes], 'chunked.dat')])
     expect(draft.forSend()?.[0]?.dataBase64).toBe(Buffer.from(bytes).toString('base64'))
+  })
+
+  it('marks attachments unsupported without reading file bytes and blocks sending until removed', async () => {
+    const changed = vi.fn()
+    const draft = createAttachmentDraft(changed, () => 'unsupported')
+    const file = new File(['image-bytes'], 'clipboard.png', { type: 'image/png' })
+    const arrayBuffer = vi.spyOn(file, 'arrayBuffer')
+
+    await draft.add([file])
+
+    expect(arrayBuffer).not.toHaveBeenCalled()
+    expect(changed.mock.lastCall![0]).toMatchObject([
+      { status: 'unsupported', reason: 'unsupported', file: { name: 'clipboard.png' } }
+    ])
+    expect(draft.forSend()).toBeNull()
+    draft.remove(changed.mock.lastCall![0][0].file.id)
+    expect(draft.forSend()).toEqual([])
+  })
+
+  it('stores an unsupported reason code and localizes it at render time for the current locale', async () => {
+    const originalLocale = usePrefsStore.getState().locale
+    usePrefsStore.setState({ locale: 'en' })
+    try {
+      const changed = vi.fn()
+      const draft = createAttachmentDraft(changed, () => 'orca')
+      await draft.add([new File(['bytes'], 'doc.pdf', { type: 'application/pdf' })])
+      const entry = changed.mock.lastCall![0][0]
+      expect(entry.status).toBe('unsupported')
+      expect(entry.reason).toBe('orca')
+      expect(entry.error).toBeUndefined()
+
+      const formatReason = (attachmentDraftModule as unknown as Record<string, unknown>).formatUnsupportedAttachmentReason as
+        | ((reason?: string) => string)
+        | undefined
+      expect(typeof formatReason).toBe('function')
+      expect(formatReason!(entry.reason)).toBe('Orca does not support direct attachments yet')
+      usePrefsStore.setState({ locale: 'zh' })
+      expect(formatReason!(entry.reason)).toBe('Orca 暂不支持直接发送附件')
+    } finally {
+      usePrefsStore.setState({ locale: originalLocale })
+    }
+  })
+
+  it('lets an unmounted owner gate late read completions without permanently disabling the controller', async () => {
+    let active = true
+    const changed = vi.fn()
+    const draft = createAttachmentDraft((next) => {
+      if (active) changed(next)
+    })
+    const slow = new File(['a'], 'slow.txt')
+    let finish!: (buf: ArrayBuffer) => void
+    vi.spyOn(slow, 'arrayBuffer').mockReturnValue(new Promise((resolve) => { finish = resolve }))
+
+    const pending = draft.add([slow])
+    expect(changed).toHaveBeenCalledTimes(1)
+    active = false
+    finish(new Uint8Array([97]).buffer)
+    await pending
+    expect(changed).toHaveBeenCalledTimes(1)
+
+    active = true
+    await draft.add([new File(['b'], 'next.txt')])
+    expect(draft.forSend()).toMatchObject([{ name: 'slow.txt', dataBase64: 'YQ==' }, { name: 'next.txt', dataBase64: 'Yg==' }])
   })
 })
 

@@ -5,6 +5,11 @@ import { app, safeStorage } from 'electron'
 import { createMutex } from '@shared/proxyPool'
 import type { McpConfigScope, McpServerSource, McpTransportType } from '@shared/workspace'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
+import {
+  isSafeStorageBackendAvailable,
+  isSafeStorageEncryptionAvailable,
+  rejectLinuxBasicTextBackend
+} from '../safeStorageGuard'
 import type { ParsedMcpServer } from './configParser'
 
 const STORE_FILE = 'mcp-registry.json'
@@ -122,20 +127,11 @@ function writeRawRegistry(data: McpRegistryFile): void {
 }
 
 export async function isMcpEncryptionAvailable(): Promise<boolean> {
-  try {
-    if (typeof safeStorage?.isAsyncEncryptionAvailable === 'function') {
-      return await safeStorage.isAsyncEncryptionAvailable()
-    }
-    if (typeof safeStorage?.isEncryptionAvailable === 'function') {
-      return safeStorage.isEncryptionAvailable()
-    }
-  } catch {
-    /* unavailable */
-  }
-  return false
+  return isSafeStorageEncryptionAvailable(safeStorage)
 }
 
 async function encryptSecrets(secrets: StoredMcpSecrets): Promise<string> {
+  rejectLinuxBasicTextBackend(safeStorage)
   const available = await isMcpEncryptionAvailable()
   if (!available) {
     throw new Error('系统钥匙串加密（safeStorage）当前不可用，已拒绝明文保存 MCP 密钥（env/headers）')
@@ -149,7 +145,7 @@ async function encryptSecrets(secrets: StoredMcpSecrets): Promise<string> {
 }
 
 async function decryptSecrets(encBase64: string): Promise<StoredMcpSecrets> {
-  const available = await isMcpEncryptionAvailable()
+  const available = await isSafeStorageBackendAvailable(safeStorage)
   if (!available) {
     throw new Error('系统钥匙串加密（safeStorage）当前不可用，无法解密 MCP 密钥')
   }

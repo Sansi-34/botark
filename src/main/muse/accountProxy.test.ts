@@ -1,20 +1,26 @@
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { safeStorage } from 'electron'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { closeAllLocalProxyBridges } from '../localProxyBridge'
 
+const proxyState = vi.hoisted(() => ({
+  encryptionAvailable: true,
+  storageBackend: 'gnome_libsecret' as string,
+  encryptAsync: vi.fn(async (plain: string) => Buffer.from(`ok:${plain}`, 'utf8'))
+}))
+
 const dir = mkdtempSync(join(tmpdir(), 'bothub-proxy-'))
 const setProxy = vi.fn(async (_cfg: unknown) => undefined)
 const closeAllConnections = vi.fn(async () => undefined)
-let encryptionAvailable = true
 
 vi.mock('electron', () => ({
   app: { getPath: () => dir },
   safeStorage: {
-    isAsyncEncryptionAvailable: async () => encryptionAvailable,
-    encryptStringAsync: async (plain: string) => Buffer.from(`ok:${plain}`, 'utf8'),
+    isAsyncEncryptionAvailable: async () => proxyState.encryptionAvailable,
+    getSelectedStorageBackend: () => proxyState.storageBackend,
+    encryptStringAsync: proxyState.encryptAsync,
     decryptStringAsync: async (buf: Buffer) => {
       const s = buf.toString('utf8')
       if (!s.startsWith('ok:')) throw new Error('bad key')
@@ -58,7 +64,9 @@ afterAll(async () => {
 beforeEach(() => {
   setProxy.mockClear()
   closeAllConnections.mockClear()
-  encryptionAvailable = true
+  proxyState.encryptAsync.mockClear()
+  proxyState.encryptionAvailable = true
+  proxyState.storageBackend = 'gnome_libsecret'
   writeFileSync(join(dir, 'muse-account-proxy.json'), JSON.stringify({ acc1: { enc: 'AAAA' } }))
   writeFileSync(join(dir, 'muse-proxy-pool.json'), '[]')
 })
@@ -80,7 +88,7 @@ describe('account proxy fails closed', () => {
 
   it('does not report direct when a stored proxy cannot be decrypted', async () => {
     await expect(loadProxyConfig('acc1')).rejects.toBeInstanceOf(ProxyConfigUnreadableError)
-    encryptionAvailable = false
+    proxyState.encryptionAvailable = false
     await expect(loadProxyConfig('acc1')).rejects.toBeInstanceOf(ProxyConfigUnreadableError)
   })
 
@@ -297,7 +305,25 @@ describe('account proxy read caching', () => {
   it('still fails closed when encryption becomes unavailable after a cached read', async () => {
     await saveProxyConfig('locked-acc', { mode: 'http', host: 'secure.example.com', port: 8080 })
     expect(await loadProxyConfig('locked-acc')).toMatchObject({ host: 'secure.example.com' })
-    encryptionAvailable = false
+    proxyState.encryptionAvailable = false
     await expect(loadProxyConfig('locked-acc')).rejects.toBeInstanceOf(ProxyConfigUnreadableError)
+  })
+
+  it('refuses Linux basic_text weak encryption for account proxies and proxy pool imports', async () => {
+    proxyState.storageBackend = 'basic_text'
+    await expect(saveProxyConfig('linux-basic-text', {
+      mode: 'http',
+      host: 'proxy.example.com',
+      port: 8080,
+      username: 'alice',
+      password: 'PROXY_SECRET_PLAINTEXT'
+    })).rejects.toThrow(/Secret Service|gnome-keyring|KWallet/)
+    await expect(importProxyPool('http://alice:POOL_SECRET_PLAINTEXT@proxy.example.com:8080')).rejects.toThrow(
+      /Secret Service|gnome-keyring|KWallet/
+    )
+    expect(proxyState.encryptAsync).not.toHaveBeenCalled()
+    expect(readFileSync(join(dir, 'muse-account-proxy.json'), 'utf8')).not.toContain('linux-basic-text')
+    expect(readFileSync(join(dir, 'muse-proxy-pool.json'), 'utf8')).toBe('[]')
+    expect(existsSync(join(dir, 'muse-proxy-pool.json'))).toBe(true)
   })
 })

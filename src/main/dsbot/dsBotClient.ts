@@ -191,7 +191,7 @@ function parseSetCookies(headers: Headers): string | undefined {
   return pairs.length > 0 ? pairs.join('; ') : undefined
 }
 
-async function exchangeChannelTokenIfNeeded(
+export async function exchangeChannelTokenIfNeeded(
   rawUrl: string,
   proxyUrl: string | undefined,
   existingCookie?: string
@@ -201,12 +201,15 @@ async function exchangeChannelTokenIfNeeded(
     return { baseUrl, cookie: existingCookie }
   }
   const authUrl = `${baseUrl}/?token=${encodeURIComponent(initialToken)}`
-  const res = await proxyFetch(proxyUrl, authUrl, {
+  const init: RequestInit = {
     method: 'GET',
     redirect: 'manual',
     headers: existingCookie ? { cookie: existingCookie } : undefined,
     signal: AbortSignal.timeout(12_000)
-  })
+  }
+  // Electron's net.fetch rejects manual-redirect responses with "Redirect was cancelled",
+  // so the 302 (+ Set-Cookie) token exchange must go through Node's fetch when no proxy is set.
+  const res = proxyUrl ? await proxyFetch(proxyUrl, authUrl, init) : await fetch(authUrl, init)
   const cookie = parseSetCookies(res.headers) || existingCookie
   return { baseUrl, cookie }
 }

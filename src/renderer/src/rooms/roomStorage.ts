@@ -436,6 +436,8 @@ export function createShardedRoomStorage(opts: {
       }
       const manifest = parsed.roomShards
       const rawRooms = Array.isArray(parsed.state.rooms) ? parsed.state.rooms : []
+      restoredShards.clear()
+      writtenShards.clear()
       const rooms = rawRooms.map((room) => {
         if (!room || typeof room !== 'object' || typeof room.id !== 'string' || !(room.id in manifest)) return room
         const inlineMessages = Array.isArray(room.messages) ? room.messages : []
@@ -458,6 +460,13 @@ export function createShardedRoomStorage(opts: {
       lastState = undefined
       lastVersion = undefined
       lastEnvelopeJson = raw
+      if (!prunedOrphans && store) {
+        for (const shardKey of listShardKeys(store)) {
+          const count = manifest[shardRoomId(shardKey)]
+          if (typeof count === 'number' && count > 0) continue
+          try { store.removeItem(shardKey) } catch { /* best effort */ }
+        }
+      }
       prunedOrphans = true
       return { ...parsed, state: { ...parsed.state, rooms } }
     } catch (error) {

@@ -7,7 +7,12 @@ import type { BrowserWindow } from 'electron'
 const mocks = vi.hoisted(() => ({
   confirm: vi.fn(),
   handle: vi.fn(),
-  userDataDir: ''
+  userDataDir: '',
+  startTunnel: vi.fn()
+}))
+
+vi.mock('./cloudflaredTunnel', () => ({
+  startCloudflaredQuickTunnel: mocks.startTunnel
 }))
 
 vi.mock('electron', () => ({
@@ -82,6 +87,7 @@ describe('workspace portal', () => {
     mocks.handle.mockReset()
     mocks.confirm.mockReset()
     mocks.confirm.mockResolvedValue({ response: 1 })
+    mocks.startTunnel.mockReset()
     tempBase = await mkdtemp(join(tmpdir(), 'botark-portal-'))
     root = join(tempBase, 'ws')
     await mkdir(root, { recursive: true })
@@ -256,6 +262,56 @@ describe('workspace portal', () => {
       `${state.localUrl}/raw?path=${encodeURIComponent('../outside.txt')}&token=${tokenOf(state)}`
     )
     expect(res.status).toBe(500)
+  })
+
+  it('does not leave a portal or tunnel running when closed or unbound during a pending open', async () => {
+    setWorkspacePortalTunnelEnabled(true)
+    await bindRoot('room-1', root)
+    let resolveConfirm!: (value: { response: number }) => void
+    mocks.confirm.mockImplementationOnce(() => new Promise((resolve) => { resolveConfirm = resolve }))
+
+    const openingDuringConfirm = portalRequest({ op: 'open', scope: 'room-1' })
+    await vi.waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
+    await portalRequest({ op: 'close', scope: 'room-1' })
+    resolveConfirm({ response: 1 })
+    expect((await openingDuringConfirm).running).toBe(false)
+    expect(mocks.startTunnel).not.toHaveBeenCalled()
+
+    const kill = vi.fn()
+    let resolveTunnel!: (handle: unknown) => void
+    mocks.startTunnel.mockImplementationOnce(() => new Promise((resolve) => { resolveTunnel = resolve }))
+    const openingDuringTunnel = portalRequest({ op: 'open', scope: 'room-1' })
+    await vi.waitFor(() => expect(mocks.startTunnel).toHaveBeenCalledTimes(1))
+    await workspaceOp('room-1', { op: 'unbind' })
+
+    resolveTunnel({
+      publicUrl: 'https://fixture.trycloudflare.com',
+      proc: { kill, once: vi.fn(), exitCode: null }
+    })
+    const late = await openingDuringTunnel
+    expect(late.running).toBe(false)
+    expect(kill).toHaveBeenCalledTimes(1)
+    expect((await portalRequest({ op: 'status', scope: 'room-1' })).running).toBe(false)
+  })
+
+  it('does not write a file approved after the portal session was closed', async () => {
+    await bindRoot('room-1', root)
+    const state = await portalRequest({ op: 'open', scope: 'room-1' })
+    const tok = tokenOf(state)
+    let resolveConfirm!: (value: { response: number }) => void
+    mocks.confirm.mockImplementationOnce(() => new Promise((resolve) => { resolveConfirm = resolve }))
+
+    const writePending = fetch(`${state.localUrl}/write`, {
+      method: 'POST',
+      body: new URLSearchParams({ path: 'notes.txt', text: 'stale write\n', token: tok })
+    }).catch(() => undefined)
+    await vi.waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
+
+    await portalRequest({ op: 'close', scope: 'room-1' })
+    resolveConfirm({ response: 1 })
+    await writePending
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(await readFile(join(root, 'notes.txt'), 'utf-8')).toBe('hello portal\n')
   })
 })
 

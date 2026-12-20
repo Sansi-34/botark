@@ -12,13 +12,19 @@ type State = {
   messages: Record<string, ChatMessage[]>
 }
 
-function makeStorage(maxTotalChars = Infinity, maxKeyChars = Infinity) {
+function makeStorage(initialMaxTotalChars = Infinity, initialMaxKeyChars = Infinity) {
   const map = new Map<string, string>()
   const writes: string[] = []
   let usedChars = 0
+  let maxTotalChars = initialMaxTotalChars
+  let maxKeyChars = initialMaxKeyChars
   return {
     map,
     writes,
+    setLimits(total = Infinity, perKey = Infinity) {
+      maxTotalChars = total
+      maxKeyChars = perKey
+    },
     get length() { return map.size },
     key: (i: number) => [...map.keys()][i] ?? null,
     getItem: (k: string) => map.get(k) ?? null,
@@ -226,6 +232,64 @@ describe('createShardedWorkspaceStorage', () => {
     const tinyPersistence = createShardedWorkspaceStorage<State>({ name: KEY, backing: () => tiny, debounceMs: 0, onError: onTinyError })
     expect(() => tinyPersistence.storage.setItem(KEY, { state, version: 0 })).not.toThrow()
     expect(onTinyError).toHaveBeenCalledOnce()
+  })
+
+  it('preserves existing shards when global compaction cannot fit the manifest envelope', () => {
+    const store = makeStorage()
+    const state = makeState()
+    const writer = createShardedWorkspaceStorage<State>({ name: KEY, backing: () => store, debounceMs: 0 })
+    writer.storage.setItem(KEY, { state, version: 0 })
+    const originalMessages = readState<State>(writer.storage).state.messages
+
+    // Another origin key consumes 2k chars; total usage fits under a 4k quota, but
+    // growing non-message workspace metadata makes even the shard-free envelope exceed it.
+    store.setItem('other-origin-key', 'z'.repeat(2_000))
+    store.setLimits(4_000)
+
+    const onError = vi.fn()
+    const nextState: State = {
+      ...state,
+      bots: [{ id: 'bot-a', name: 'M'.repeat(2_100) }, state.bots[1]!],
+      selectedBotId: 'bot/"b"',
+      messages: { ...state.messages, 'bot-a': [...state.messages['bot-a']!, msg('new', 'bot-a', 'w'.repeat(2_000))] }
+    }
+    writer.storage.setItem(KEY, { state: nextState, version: 0 })
+
+    const reader = createShardedWorkspaceStorage<State>({ name: KEY, backing: () => store, debounceMs: 0, onError })
+    const restored = readState<State>(reader.storage)
+    expect(restored.state.messages['bot-a']).toEqual(originalMessages['bot-a'])
+    expect(restored.state.messages['bot/"b"']).toEqual(originalMessages['bot/"b"'])
+  })
+
+  it('prunes malformed percent-encoded orphan shard keys without aborting the flush', () => {
+    const store = makeStorage()
+    store.setItem(`${KEY}:bot:%E0%A4%A`, '[]')
+    const onError = vi.fn()
+    const persistence = createShardedWorkspaceStorage<State>({ name: KEY, backing: () => store, debounceMs: 0, onError })
+
+    persistence.storage.setItem(KEY, { state: makeState(), version: 0 })
+
+    expect(onError).not.toHaveBeenCalled()
+    expect(store.map.has(`${KEY}:bot:%E0%A4%A`)).toBe(false)
+    expect(readState<State>(persistence.storage).state.messages['bot-a']).toHaveLength(5)
+  })
+
+  it('recovers full message fidelity on later writes once quota pressure is relieved', () => {
+    const store = makeStorage(Infinity, 2_000)
+    const persistence = createShardedWorkspaceStorage<State>({ name: KEY, backing: () => store, debounceMs: 0 })
+    const state = makeState()
+    state.messages['bot-a'] = [msg('huge', 'bot-a', 'x'.repeat(5_000))]
+    persistence.storage.setItem(KEY, { state, version: 0 })
+    expect(readState<State>(persistence.storage).state.messages['bot-a']![0]!.text).toMatch(/^\[Message body omitted/)
+
+    store.setLimits(Infinity, Infinity)
+    const fullText = 'y'.repeat(1_500)
+    persistence.storage.setItem(KEY, {
+      state: { ...state, messages: { ...state.messages, 'bot-a': [...state.messages['bot-a']!, msg('followup', 'bot-a', fullText)] } },
+      version: 0
+    })
+
+    expect(readState<State>(persistence.storage).state.messages['bot-a']!.at(-1)!.text).toBe(fullText)
   })
 
   it('debounces writes until flush and retries when a flush fails', () => {

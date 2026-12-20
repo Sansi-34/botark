@@ -918,6 +918,9 @@ export const MessageBubble = memo(function MessageBubble({
   const openWebSessionAt = useBotStore((s) => s.openWebSessionAt)
   const fallbackBot = useBotStore((s) => (bot ? undefined : s.bots.find((b) => b.id === message.botId)))
   const botMeta = bot ?? fallbackBot
+  const mediaAgentId = message.agentId ?? botMeta?.selectedAgentId
+  const mediaSessionId = botMeta?.activeSessionId
+  const mediaScope = useMemo(() => ({ agentId: mediaAgentId, sessionId: mediaSessionId }), [mediaAgentId, mediaSessionId])
   const [articleExpanded, setArticleExpanded] = useState(false)
   const [copiedMsg, setCopiedMsg] = useState(false)
   const [reactedEmoji, setReactedEmoji] = useState<string | null>(null)
@@ -1199,7 +1202,7 @@ export const MessageBubble = memo(function MessageBubble({
           <MediaPreview
             parts={media}
             accountId={message.accountId}
-            scope={{ agentId: message.agentId ?? botMeta?.selectedAgentId, sessionId: botMeta?.activeSessionId }}
+            scope={mediaScope}
             onOpenDoc={openDocument}
           />
         </div>

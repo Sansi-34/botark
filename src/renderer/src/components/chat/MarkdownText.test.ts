@@ -183,3 +183,38 @@ it('updates inline file-link titles when the app locale changes', () => {
   const zh = renderToStaticMarkup(createElement(MarkdownText, { text, onFileLinkClick: () => {} }))
   expect(zh).toContain('点击原生打开预览')
 })
+
+it('does not reuse handler-free cached link and file blocks when interactive handlers are later provided', () => {
+  const cases = [
+    'Open [report](workspace/report.md) now\n\nTail',
+    'Open `workspace/report.md` now\n\nTail',
+    '![diagram](workspace/diagram.png)\n\nTail',
+    'Please [Sign in](https://muse.ai/login) now\n\nTail',
+    'Visit https://muse.ai/login now\n\nTail',
+    'Run [action](custom:run) now\n\nTail'
+  ]
+  for (const text of cases) {
+    renderToStaticMarkup(createElement('div', null, renderMarkdownBlocks(text, { locale: 'en' })))
+    const linkCalls: string[] = []
+    const fileCalls: string[] = []
+    const nodes = renderMarkdownBlocks(text, {
+      locale: 'en',
+      onLinkClick: (href) => { linkCalls.push(href); return true },
+      onFileLinkClick: (path) => { fileCalls.push(path) }
+    })
+    const links = findLinks(nodes)
+    const buttons = findButtons(nodes)
+    expect(links.length + buttons.length, text).toBeGreaterThan(0)
+    for (const link of links) {
+      let prevented = false
+      link.props.onClick?.({ preventDefault: () => { prevented = true } })
+      expect(prevented, text).toBe(true)
+    }
+    buttons[0]?.props.onClick?.()
+    if (text.includes('workspace/')) {
+      expect(fileCalls.length, text).toBeGreaterThan(0)
+    } else {
+      expect(linkCalls.length, text).toBeGreaterThan(0)
+    }
+  }
+})

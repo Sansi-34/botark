@@ -54,7 +54,8 @@ interface PortalSession {
 }
 
 const sessions = new Map<string, PortalSession>()
-const pendingOpens = new Map<string, Promise<PortalState>>()
+const pendingOpens = new Map<string, { generation: number; promise: Promise<PortalState> }>()
+const closeGenerations = new Map<string, number>()
 
 let currentOwner: (() => BrowserWindow | null) | null = null
 let tunnelEnabled = true
@@ -416,24 +417,29 @@ async function runPortalTool(
   name: string,
   args: Record<string, unknown>
 ): Promise<string> {
-  const owner = currentOwner?.()
-  if (!owner) return 'error: BotArk window is not available'
-  if (name === 'write' || name === 'patch') {
-    const targetPath = typeof args['path'] === 'string' ? args['path'] : ''
-    const byteLen = typeof args['text'] === 'string' ? Buffer.byteLength(args['text'], 'utf-8') : 0
-    const choice = await dialog.showMessageBox(owner, {
-      type: 'question',
-      message: nativeDisplayCopy("工作区门户请求保存文件：{0}", "The workspace portal is requesting permission to save a file: {0}", [(targetPath)]),
-      detail: nativeDisplayCopy("工作区：{0}\n目标文件：{1}\n内容大小：{2} 字节\n\n确认允许本次写入？", "Workspace: {0}\nTarget file: {1}\nSize: {2} bytes\n\nAllow this write?", [(session.root), (targetPath), (byteLen)]),
-      buttons: [nativeDisplayCopy("取消", "Cancel"), nativeDisplayCopy("允许一次", "Allow once")],
-      defaultId: 0,
-      cancelId: 0,
-      noLink: true
-    })
-    if (choice.response !== 1) return 'error: 用户已取消本次操作'
+  const assertActive = (): void => {
+    if (sessions.get(session.scope) !== session) throw new Error('Portal session is closed')
   }
   try {
-    return await workspaceFile(session.root, name, args)
+    assertActive()
+    const owner = currentOwner?.()
+    if (!owner) return 'error: BotArk window is not available'
+    if (name === 'write' || name === 'patch') {
+      const targetPath = typeof args['path'] === 'string' ? args['path'] : ''
+      const byteLen = typeof args['text'] === 'string' ? Buffer.byteLength(args['text'], 'utf-8') : 0
+      const choice = await dialog.showMessageBox(owner, {
+        type: 'question',
+        message: nativeDisplayCopy("工作区门户请求保存文件：{0}", "The workspace portal is requesting permission to save a file: {0}", [(targetPath)]),
+        detail: nativeDisplayCopy("工作区：{0}\n目标文件：{1}\n内容大小：{2} 字节\n\n确认允许本次写入？", "Workspace: {0}\nTarget file: {1}\nSize: {2} bytes\n\nAllow this write?", [(session.root), (targetPath), (byteLen)]),
+        buttons: [nativeDisplayCopy("取消", "Cancel"), nativeDisplayCopy("允许一次", "Allow once")],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true
+      })
+      if (choice.response !== 1) return 'error: 用户已取消本次操作'
+      assertActive()
+    }
+    return await workspaceFile(session.root, name, args, assertActive)
   } catch (err) {
     return `error: ${err instanceof Error ? err.message : String(err)}`
   }
@@ -476,8 +482,26 @@ async function startTunnel(session: PortalSession): Promise<void> {
   }
 }
 
-async function openPortalInternal(scopeId: string, owner: BrowserWindow): Promise<PortalState> {
+async function disposeSession(session: PortalSession): Promise<void> {
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer)
+    session.idleTimer = null
+  }
+  try {
+    session.tunnel?.kill()
+  } catch {
+    /* ignore */
+  }
+  await new Promise<void>((resolve) => {
+    session.server.closeAllConnections?.()
+    session.server.close(() => resolve())
+  })
+}
+
+async function openPortalInternal(scopeId: string, owner: BrowserWindow, generation: number): Promise<PortalState> {
+  const isCurrent = (): boolean => (closeGenerations.get(scopeId) ?? 0) === generation
   const root = await resolveWorkspaceRootFor(scopeId)
+  if (!isCurrent()) return { scope: scopeId, running: false, tools: [] }
   if (!root) {
     await closePortal(scopeId)
     return { scope: scopeId, running: false, tools: [], error: '请先选择工作区目录' }
@@ -490,11 +514,14 @@ async function openPortalInternal(scopeId: string, owner: BrowserWindow): Promis
       touchSession(existing)
       return stateOf(existing)
     }
-    await closePortal(scopeId)
+    sessions.delete(scopeId)
+    await disposeSession(existing)
+    if (!isCurrent()) return { scope: scopeId, running: false, tools: [] }
   }
 
   if (tunnelEnabled) {
     const approved = await confirmPublicTunnel(owner, root)
+    if (!isCurrent()) return { scope: scopeId, running: false, tools: [] }
     if (!approved) {
       return { scope: scopeId, running: false, tools: [], error: '用户已取消发布工作区门户' }
     }
@@ -538,12 +565,13 @@ async function openPortalInternal(scopeId: string, owner: BrowserWindow): Promis
   session.localUrl = `http://${PORTAL_HOST}:${port}`
 
   await startTunnel(session)
+  if (!isCurrent()) {
+    await disposeSession(session)
+    return { scope: scopeId, running: false, tools: [] }
+  }
   if (tunnelEnabled && !session.publicUrl) {
     const err = session.error ?? '无法建立公网隧道'
-    await new Promise<void>((resolve) => {
-      server.closeAllConnections?.()
-      server.close(() => resolve())
-    })
+    await disposeSession(session)
     return { scope: scopeId, running: false, tools: [], error: err }
   }
 
@@ -554,33 +582,23 @@ async function openPortalInternal(scopeId: string, owner: BrowserWindow): Promis
 
 async function openPortal(scope: string, owner: BrowserWindow): Promise<PortalState> {
   const scopeId = normalizeScope(scope)
+  const generation = closeGenerations.get(scopeId) ?? 0
   const inflight = pendingOpens.get(scopeId)
-  if (inflight) return inflight
-  const run = openPortalInternal(scopeId, owner).finally(() => {
-    if (pendingOpens.get(scopeId) === run) pendingOpens.delete(scopeId)
+  if (inflight && inflight.generation === generation) return inflight.promise
+  const run = openPortalInternal(scopeId, owner, generation).finally(() => {
+    if (pendingOpens.get(scopeId)?.promise === run) pendingOpens.delete(scopeId)
   })
-  pendingOpens.set(scopeId, run)
+  pendingOpens.set(scopeId, { generation, promise: run })
   return run
 }
 
 export async function closePortal(scope: string): Promise<void> {
   const scopeId = normalizeScope(scope)
+  closeGenerations.set(scopeId, (closeGenerations.get(scopeId) ?? 0) + 1)
   const session = sessions.get(scopeId)
   if (!session) return
   sessions.delete(scopeId)
-  if (session.idleTimer) {
-    clearTimeout(session.idleTimer)
-    session.idleTimer = null
-  }
-  try {
-    session.tunnel?.kill()
-  } catch {
-    /* ignore */
-  }
-  await new Promise<void>((resolve) => {
-    session.server.closeAllConnections?.()
-    session.server.close(() => resolve())
-  })
+  await disposeSession(session)
 }
 
 function entryUrlFor(session: PortalSession): string | undefined {
@@ -625,5 +643,5 @@ export function setWorkspacePortalIdleTimeoutMs(ms: number): void {
 export async function stopWorkspacePortals(): Promise<void> {
   rootChangeUnsubscribe?.()
   rootChangeUnsubscribe = null
-  for (const scope of [...sessions.keys()]) await closePortal(scope)
+  for (const scope of new Set([...sessions.keys(), ...pendingOpens.keys()])) await closePortal(scope)
 }

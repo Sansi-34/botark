@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const state = vi.hoisted(() => ({
   userDataDir: '',
   encryptionAvailable: true,
-  decryptShouldFail: false
+  decryptShouldFail: false,
+  backend: 'gnome_libsecret' as string,
+  encrypt: vi.fn((plain: string) => Buffer.from(`enc:${plain}`, 'utf8'))
 }))
 
 vi.mock('electron', () => ({
@@ -15,7 +17,8 @@ vi.mock('electron', () => ({
   },
   safeStorage: {
     isEncryptionAvailable: () => state.encryptionAvailable,
-    encryptString: (plain: string) => Buffer.from(`enc:${plain}`, 'utf8'),
+    getSelectedStorageBackend: () => state.backend,
+    encryptString: state.encrypt,
     decryptString: (buf: Buffer) => {
       if (state.decryptShouldFail) throw new Error('keychain locked')
       const text = buf.toString('utf8')
@@ -27,6 +30,7 @@ vi.mock('electron', () => ({
 
 import {
   getMcpRegistryPath,
+  isMcpEncryptionAvailable,
   loadMcpRegistry,
   removePersistedScope,
   removePersistedServer,
@@ -43,6 +47,8 @@ describe('mcpStore', () => {
     await mkdir(state.userDataDir, { recursive: true })
     state.encryptionAvailable = true
     state.decryptShouldFail = false
+    state.backend = 'gnome_libsecret'
+    state.encrypt.mockClear()
   })
 
   it('deletes just the requested room scope while retaining shared directory trust', async () => {
@@ -132,6 +138,31 @@ describe('mcpStore', () => {
 
     const reg = await loadMcpRegistry()
     expect(reg.persistedCount).toBe(0)
+  })
+
+  it('reports Linux basic_text as unavailable and refuses to encrypt MCP secrets with Secret Service guidance', async () => {
+    state.backend = 'basic_text'
+    expect(await isMcpEncryptionAvailable()).toBe(false)
+    await expect(
+      savePersistedServer({
+        targetScope: 'global',
+        scopeId: '__global__',
+        source: 'manual',
+        server: {
+          name: 'linux-basic-text-srv',
+          transport: 'stdio',
+          command: 'node',
+          env: { API_KEY: 'MCP_BASIC_TEXT_MUST_NOT_HIT_DISK' },
+          enabled: true,
+          needsConfig: false,
+          unresolvedVars: []
+        }
+      })
+    ).rejects.toThrow(/Secret Service|gnome-keyring|KWallet/)
+    expect(state.encrypt).not.toHaveBeenCalled()
+    const diskRaw = await readFile(getMcpRegistryPath(), 'utf8').catch(() => '{}')
+    expect(diskRaw).not.toContain('MCP_BASIC_TEXT_MUST_NOT_HIT_DISK')
+    expect((await loadMcpRegistry()).persistedCount).toBe(0)
   })
 
   it('hydrates trusted directory via realpath and handles decrypt failure per-server without crashing', async () => {

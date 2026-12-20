@@ -1,12 +1,26 @@
 import type { AttachmentMeta } from '@adapters/types'
 import { createId } from '@shared/id'
+import { desktopCopy, desktopNotice } from '@/lib/desktopCopy'
 
 const MAX_IMAGE_ATTACHMENT_BYTES = 20 * 1024 * 1024
 const MAX_FILE_ATTACHMENT_BYTES = 50 * 1024 * 1024
 
+export type UnsupportedAttachmentReason = 'gemini-web' | 'orca' | 'unsupported'
+
 export type DraftAttachment = {
   file: AttachmentMeta
-  status: 'reading' | 'ready' | 'too-large' | 'empty' | 'read-failed'
+  status: 'reading' | 'ready' | 'too-large' | 'empty' | 'read-failed' | 'unsupported'
+  reason?: UnsupportedAttachmentReason
+}
+
+export function formatUnsupportedAttachmentReason(reason?: UnsupportedAttachmentReason): string {
+  if (reason === 'gemini-web') {
+    return desktopNotice('Gemini 网页版暂不支持直接发送附件；可在内置网页会话中上传，历史图片与文件会自动同步')
+  }
+  if (reason === 'orca') {
+    return desktopCopy('Orca 暂不支持直接发送附件', 'Orca does not support direct attachments yet')
+  }
+  return desktopCopy('暂不支持发送附件', 'Attachments are not supported on this platform')
 }
 
 function inferBrowserFileMime(file: File): string {
@@ -30,7 +44,7 @@ function inferBrowserFileMime(file: File): string {
   return file.type || 'application/octet-stream'
 }
 
-function queueFile(file: File): DraftAttachment {
+function queueFile(file: File, unsupportedReason?: UnsupportedAttachmentReason): DraftAttachment {
   const mimeType = inferBrowserFileMime(file)
   const limit = mimeType.startsWith('image/') ? MAX_IMAGE_ATTACHMENT_BYTES : MAX_FILE_ATTACHMENT_BYTES
   return {
@@ -40,7 +54,8 @@ function queueFile(file: File): DraftAttachment {
       size: file.size,
       mimeType
     },
-    status: file.size === 0 ? 'empty' : file.size > limit ? 'too-large' : 'reading'
+    status: unsupportedReason ? 'unsupported' : file.size === 0 ? 'empty' : file.size > limit ? 'too-large' : 'reading',
+    reason: unsupportedReason
   }
 }
 
@@ -83,8 +98,12 @@ async function encodeAttachmentChunks(buffer: ArrayBuffer): Promise<string> {
 }
 
 /** Keeps file selection synchronous so a submit in the same event turn sees it. */
-export function createAttachmentDraft(onChange: (entries: DraftAttachment[]) => void) {
-  let entries: DraftAttachment[] = []
+export function createAttachmentDraft(
+  onChange: (entries: DraftAttachment[]) => void,
+  getUnsupportedReason?: () => UnsupportedAttachmentReason | undefined,
+  initialEntries: DraftAttachment[] = []
+) {
+  let entries: DraftAttachment[] = initialEntries
   const update = (next: DraftAttachment[]) => {
     entries = next
     onChange(next)
@@ -92,13 +111,14 @@ export function createAttachmentDraft(onChange: (entries: DraftAttachment[]) => 
 
   return {
     async add(files: FileList | File[]): Promise<void> {
-      const batch = Array.from(files, (file) => ({ file, entry: queueFile(file) }))
+      const unsupportedReason = getUnsupportedReason?.()
+      const batch = Array.from(files, (file) => ({ file, entry: queueFile(file, unsupportedReason) }))
       if (batch.length === 0) return
       update([...entries, ...batch.map(({ entry }) => entry)])
       await Promise.all(batch.map(async ({ file, entry }) => {
         if (entry.status !== 'reading') return
         const result = await readFile(file, entry)
-        // The user can remove an attachment before its read finishes.
+        // The user can remove an attachment before its read finishes; unmounted owners gate onChange.
         if (!entries.includes(entry)) return
         update(entries.map((item) => item === entry ? result : item))
       }))

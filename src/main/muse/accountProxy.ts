@@ -12,6 +12,7 @@ import { SocksProxyAgent } from "socks-proxy-agent"
 import type { Agent } from "node:https"
 import { partitionForAccount } from "../webContentsViewManager"
 import { readJsonFile, writeJsonAtomic } from "../jsonFile"
+import { rejectLinuxBasicTextBackend } from "../safeStorageGuard"
 import { ensureLocalProxyBridge } from "../localProxyBridge"
 import { remoteDnsProxyUrl } from "../proxyUrl"
 import { probeProxyUrl, runWithConcurrency, type ProxyProbeOptions } from "../proxyHealthCheck"
@@ -277,6 +278,7 @@ async function saveProxyConfigUnlocked(accountId: string, input: MuseProxyConfig
     const prev = await loadProxyConfig(accountId).catch(() => null)
     if (prev?.password && proxyIdentity(prev) === proxyIdentity(next)) next.password = prev.password
   }
+  rejectLinuxBasicTextBackend(safeStorage)
   const available = await safeStorage.isAsyncEncryptionAvailable()
   if (!available) {
     throw new Error("safeStorage encryption unavailable; refusing to store proxy credentials in plaintext")
@@ -564,6 +566,7 @@ export async function importProxyPool(
   rawText: string,
   defaultMode: Exclude<MuseProxyMode, "direct"> = "socks5"
 ): Promise<{ added: number; total: number; items: MuseProxyPoolItemView[] }> {
+  rejectLinuxBasicTextBackend(safeStorage)
   const available = await safeStorage.isAsyncEncryptionAvailable()
   if (!available) {
     throw new Error("safeStorage encryption unavailable")

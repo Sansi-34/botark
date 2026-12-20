@@ -5,6 +5,7 @@ import type { Readable } from 'node:stream'
 import { app } from 'electron'
 
 const TUNNEL_START_TIMEOUT_MS = 30_000
+const MAX_TUNNEL_OUTPUT_BUFFER_CHARS = 65_536
 const QUICK_TUNNEL_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/
 
 export interface CloudflaredTunnelHandle {
@@ -52,8 +53,13 @@ export async function startCloudflaredQuickTunnel(localUrl: string): Promise<Clo
       resolve(value)
     }
     const timer = setTimeout(() => finish(undefined), TUNNEL_START_TIMEOUT_MS)
-    const onData = (chunk: Buffer): void => {
-      const match = QUICK_TUNNEL_URL_RE.exec(chunk.toString('utf-8'))
+    let buffered = ''
+    const onData = (chunk: Buffer | string): void => {
+      buffered += typeof chunk === 'string' ? chunk : chunk.toString('utf-8')
+      if (buffered.length > MAX_TUNNEL_OUTPUT_BUFFER_CHARS) {
+        buffered = buffered.slice(-MAX_TUNNEL_OUTPUT_BUFFER_CHARS)
+      }
+      const match = QUICK_TUNNEL_URL_RE.exec(buffered)
       if (match) finish(match[0])
     }
     const onExit = (): void => finish(undefined)

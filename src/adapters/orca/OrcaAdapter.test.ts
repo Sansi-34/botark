@@ -171,4 +171,124 @@ describe('OrcaAdapter', () => {
     ).rejects.toMatchObject({ code: 'unsupported', message: 'Leading -- is not allowed' })
     expect(adapter.getStatus('acc_orca1')).toBe('online')
   })
+
+  it('isolates cached session IDs per account when a conversation switches Orca accounts', async () => {
+    const sentSessions: Array<{ accountId: string; sessionId?: string }> = []
+    const bridge = installBridge(async (req) => {
+      if (req.op === 'sendMessage') {
+        sentSessions.push({ accountId: req.accountId, sessionId: req.sessionId })
+        const sessionId = req.accountId === 'acc_orca1' ? 'sess-host-a' : 'sess-host-b'
+        return { ok: true, data: { messageId: 'req-1', sessionId, replyText: 'ok', noReply: false } }
+      }
+      return { ok: true, data: [] }
+    })
+    const adapter = new OrcaAdapter()
+    await adapter.connect('acc_orca1')
+    await adapter.connect('acc_orca2')
+
+    await adapter.sendMessage({ accountId: 'acc_orca1', conversationId: 'bot-1', text: 'first' })
+    await adapter.sendMessage({ accountId: 'acc_orca2', conversationId: 'bot-1', text: 'second' })
+    bridge.emit({
+      type: 'stream',
+      accountId: 'acc_orca1',
+      conversationId: 'bot-1',
+      sessionId: 'sess-host-a-late',
+      messageId: 'm-late',
+      text: 'late',
+      done: true
+    })
+    await adapter.sendMessage({ accountId: 'acc_orca2', conversationId: 'bot-1', text: 'third' })
+
+    expect(sentSessions).toEqual([
+      { accountId: 'acc_orca1', sessionId: undefined },
+      { accountId: 'acc_orca2', sessionId: undefined },
+      { accountId: 'acc_orca2', sessionId: 'sess-host-b' }
+    ])
+  })
+
+  it('clears cached sessions on clearAuth sign-out and when the account handle changes', async () => {
+    const sentSessions: Array<string | undefined> = []
+    let nextSession = 'sess-1'
+    const bridge = installBridge(async (req) => {
+      if (req.op === 'sendMessage') {
+        sentSessions.push(req.sessionId)
+        return { ok: true, data: { messageId: 'req-1', sessionId: nextSession, replyText: 'ok', noReply: false } }
+      }
+      return { ok: true, data: [] }
+    })
+    const adapter = new OrcaAdapter()
+    await adapter.connect('acc_orca1')
+
+    await adapter.sendMessage({ accountId: 'acc_orca1', conversationId: 'bot-1', text: 'first' })
+    bridge.emit({ type: 'login', accountId: 'acc_orca1', signedIn: false })
+    await adapter.disconnect('acc_orca1')
+    nextSession = 'sess-2'
+    await adapter.sendMessage({ accountId: 'acc_orca1', conversationId: 'bot-1', text: 'after clearAuth' })
+
+    bridge.emit({
+      type: 'login',
+      accountId: 'acc_orca1',
+      signedIn: true,
+      handle: 'scout @ other-host',
+      displayName: 'scout'
+    })
+    nextSession = 'sess-3'
+    await adapter.sendMessage({ accountId: 'acc_orca1', conversationId: 'bot-1', text: 'after host switch' })
+
+    bridge.emit({
+      type: 'login',
+      accountId: 'acc_orca1',
+      signedIn: true,
+      handle: 'scout @ other-host',
+      displayName: 'scout renamed'
+    })
+    await adapter.sendMessage({ accountId: 'acc_orca1', conversationId: 'bot-1', text: 'same host again' })
+
+    bridge.authStatus.mockResolvedValue({
+      accountId: 'acc_orca1',
+      signedIn: true,
+      botName: 'scout',
+      displayName: 'scout',
+      handle: 'scout @ other-host'
+    })
+    await adapter.connect('acc_orca1')
+    await adapter.sendMessage({ accountId: 'acc_orca1', conversationId: 'bot-1', text: 'reconnect same host' })
+
+    bridge.authStatus.mockResolvedValue({
+      accountId: 'acc_orca1',
+      signedIn: true,
+      botName: 'scout',
+      displayName: 'scout',
+      handle: 'scout @ third-host'
+    })
+    await adapter.connect('acc_orca1')
+    await adapter.sendMessage({ accountId: 'acc_orca1', conversationId: 'bot-1', text: 'reconnect new host' })
+
+    expect(sentSessions).toEqual([undefined, undefined, undefined, 'sess-3', 'sess-3', undefined])
+  })
+
+  it('does not retain ephemeral room-turn session IDs', async () => {
+    const bridge = installBridge(async (req) => {
+      if (req.op === 'sendMessage') {
+        bridge.emit({
+          type: 'stream',
+          accountId: req.accountId,
+          requestId: req.requestId,
+          conversationId: req.botId,
+          sessionId: 'sess-room',
+          messageId: 'm-room',
+          text: 'ok',
+          done: true
+        })
+        return { ok: true, data: { messageId: 'req-room', sessionId: 'sess-room', replyText: 'ok', noReply: false } }
+      }
+      return { ok: true, data: [] }
+    })
+    const adapter = new OrcaAdapter()
+    await adapter.connect('acc_orca1')
+    await adapter.sendMessage({ accountId: 'acc_orca1', conversationId: 'room-turn-ephemeral', text: 'hi' })
+
+    const sessions = (adapter as unknown as { sessionsByAccount: Map<string, Map<string, string>> }).sessionsByAccount
+    expect(sessions.get('acc_orca1')?.has('room-turn-ephemeral')).toBeFalsy()
+  })
 })

@@ -23,6 +23,12 @@ import {
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 import { applyProxyToPartition, loadAccountProxyUrl } from '../muse/accountProxy'
 import { proxyFetch } from '../proxyTransport'
+import {
+  isLinuxBasicTextBackend,
+  isSafeStorageEncryptionAvailable,
+  linuxBasicTextUnavailableMessage,
+  rejectLinuxBasicTextBackend
+} from '../safeStorageGuard'
 import { partitionForAccount } from '../webContentsViewManager'
 import { clearGrokMainAuth, getGrokMainAuth, listGrokMainAuthAccountIds, setGrokMainAuth, type GrokMainAuth } from './grokAuthStore'
 import { restartGrokAccountWatch, stopGrokAccountWatch } from './grokWatchManager'
@@ -435,10 +441,42 @@ export async function parseAnyGrokCredentialInput(
   return null
 }
 
+async function waitSandPollDelay(ms: number, wake: SandPollWake | undefined, signal: AbortSignal | undefined): Promise<void> {
+  if (!signal) {
+    if (wake) await wake.wait(ms)
+    else await sleep(ms)
+    return
+  }
+  if (signal.aborted) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+  const aborted = new Promise<void>((resolve) => {
+    onAbort = () => {
+      if (timer) clearTimeout(timer)
+      resolve()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    if (wake) {
+      await Promise.race([wake.wait(ms), aborted])
+    } else {
+      await Promise.race([
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, ms) }),
+        aborted
+      ])
+    }
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
+
 /**
  * Poll api2 /auth/poll until tokens appear.
  * 404 → keep waiting; backoff 1s * 1.2^n cap 6s, max 180 attempts;
- * `wake` immediately skips the current wait when the browser login page confirms!
+ * `wake` immediately skips the current wait when the browser login page confirms,
+ * and `signal` aborts any in-flight request or backoff immediately on cancel/window close.
  */
 export async function pollSandAuth(
   uuid: string,
@@ -446,7 +484,9 @@ export async function pollSandAuth(
   opts: {
     accountId?: string
     isAborted?: () => boolean
+    signal?: AbortSignal
     maxAttempts?: number
+    requestTimeoutMs?: number
     fetchImpl?: typeof fetch
     wake?: SandPollWake
   } = {}
@@ -454,18 +494,25 @@ export async function pollSandAuth(
   const max = opts.maxAttempts ?? 180
   const doFetch =
     opts.fetchImpl ?? (opts.accountId ? grokFetcherForAccount(opts.accountId) : fetch)
+  const throwIfAborted = (): void => {
+    if (opts.isAborted?.() || opts.signal?.aborted) throw new Error('sand login aborted')
+  }
   let consecutiveErrors = 0
   for (let attempt = 0; attempt < max; attempt++) {
-    if (opts.isAborted?.()) throw new Error('sand login aborted')
+    throwIfAborted()
     const delay = Math.min(900 * Math.pow(1.18, attempt), 6000)
     if (attempt > 0) {
-      if (opts.wake) await opts.wake.wait(delay)
-      else await sleep(delay)
+      await waitSandPollDelay(delay, opts.wake, opts.signal)
     }
-    if (opts.isAborted?.()) throw new Error('sand login aborted')
+    throwIfAborted()
     try {
       const url = `${API}/auth/poll?uuid=${encodeURIComponent(uuid)}&verifier=${encodeURIComponent(verifier)}`
-      const res = await doFetch(url, { method: 'GET', headers: { accept: 'application/json' } })
+      const timeoutSignal = AbortSignal.timeout(opts.requestTimeoutMs ?? 25_000)
+      const res = await doFetch(url, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        signal: opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal
+      })
       if (res.status === 404) {
         consecutiveErrors = 0
         continue
@@ -484,7 +531,7 @@ export async function pollSandAuth(
         }
       }
     } catch (e) {
-      if (opts.isAborted?.()) throw new Error('sand login aborted')
+      throwIfAborted()
       consecutiveErrors++
       if (consecutiveErrors >= 5) throw e instanceof Error ? e : new Error(String(e))
     }
@@ -657,6 +704,7 @@ function invalidateCredentialSignals(accountId: string): void {
 }
 
 async function encryptTokens(tokens: SandTokens): Promise<StoredEntry> {
+  rejectLinuxBasicTextBackend(safeStorage)
   const enc = await safeStorage.encryptStringAsync(JSON.stringify(tokens))
   return { enc: enc.toString('base64') }
 }
@@ -707,7 +755,7 @@ async function writeCredential(accountId: string, tokens: SandTokens, previous?:
   const store = readFile()
   let encrypted: StoredEntry | undefined
   try {
-    if (await safeStorage.isAsyncEncryptionAvailable()) encrypted = await encryptTokens(tokens)
+    if (await isSafeStorageEncryptionAvailable(safeStorage)) encrypted = await encryptTokens(tokens)
   } catch {
     /* The credential can still be used in memory. */
   }
@@ -719,7 +767,11 @@ async function writeCredential(accountId: string, tokens: SandTokens, previous?:
       delete store[accountId]
       writeFile(store)
     }
-    console.warn('[grok] safeStorage unavailable; using a memory-only session')
+    console.warn(
+      isLinuxBasicTextBackend(safeStorage)
+        ? `[grok] ${linuxBasicTextUnavailableMessage()} Using a memory-only session.`
+        : '[grok] safeStorage unavailable; using a memory-only session'
+    )
   }
   const credential = { tokens, machineId: machineId ?? previous?.machineId }
   setGrokMainAuth(accountId, credential)
@@ -1025,8 +1077,10 @@ export async function runSandLogin(
     })
   })
 
+  const pollAbort = new AbortController()
   win.on('closed', () => {
     closed = true
+    pollAbort.abort()
     closeChildPopups()
     sandLoginWindows.delete(accountId)
   })
@@ -1074,6 +1128,7 @@ export async function runSandLogin(
     const tokens = await pollSandAuth(uuid, verifier, {
       accountId,
       isAborted: () => closed,
+      signal: pollAbort.signal,
       maxAttempts: opts.maxAttempts
     })
     if (closed || !await replaceGrokCredentials(accountId, () => tokens, { expectedRevision: revision })) {
@@ -1081,6 +1136,7 @@ export async function runSandLogin(
     }
     return { tokens, clickedConfirm }
   } finally {
+    pollAbort.abort()
     confirmTimers.forEach(clearTimeout)
     closeChildPopups()
     if (!win.isDestroyed()) win.close()

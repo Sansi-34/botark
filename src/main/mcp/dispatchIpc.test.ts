@@ -9,7 +9,12 @@ const mocks = vi.hoisted(() => ({
   confirm: vi.fn(),
   handle: vi.fn(),
   userDataDir: '',
-  runGrokRpc: vi.fn()
+  runGrokRpc: vi.fn(),
+  startTunnel: vi.fn()
+}))
+
+vi.mock('./cloudflaredTunnel', () => ({
+  startCloudflaredQuickTunnel: mocks.startTunnel
 }))
 
 vi.mock('electron', () => ({
@@ -63,6 +68,7 @@ describe('dispatch MCP IPC controller', () => {
     mocks.confirm.mockReset()
     mocks.confirm.mockResolvedValue({ response: 1 })
     mocks.runGrokRpc.mockReset()
+    mocks.startTunnel.mockReset()
     resetDispatchMcpForTests()
     setDispatchTunnelEnabled(false)
     setDispatchIdleTimeoutMs(15 * 60 * 1000)
@@ -206,5 +212,36 @@ describe('dispatch MCP IPC controller', () => {
       body: '{}'
     })
     expect(authCheck.status).not.toBe(401)
+  })
+
+  it('does not leave the connector running when stopped while tunnel startup is pending', async () => {
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    setDispatchTunnelEnabled(true)
+    let resolveConfirm!: (value: { response: number }) => void
+    mocks.confirm.mockImplementationOnce(() => new Promise((resolve) => { resolveConfirm = resolve }))
+
+    const startingDuringConfirm = ipc({ op: 'start' })
+    await vi.waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
+    await ipc({ op: 'stop' })
+    resolveConfirm({ response: 1 })
+    expect((await startingDuringConfirm).runtime.running).toBe(false)
+    expect(mocks.startTunnel).not.toHaveBeenCalled()
+
+    const kill = vi.fn()
+    let resolveTunnel!: (handle: unknown) => void
+    mocks.startTunnel.mockImplementationOnce(() => new Promise((resolve) => { resolveTunnel = resolve }))
+    const startingDuringTunnel = ipc({ op: 'start' })
+    await vi.waitFor(() => expect(mocks.startTunnel).toHaveBeenCalledTimes(1))
+    const stopped = await ipc({ op: 'stop' })
+    expect(stopped.runtime.running).toBe(false)
+
+    resolveTunnel({
+      publicUrl: 'https://fixture.trycloudflare.com',
+      proc: { kill, once: vi.fn(), exitCode: null }
+    })
+    const late = await startingDuringTunnel
+    expect(late.runtime.running).toBe(false)
+    expect(kill).toHaveBeenCalledTimes(1)
+    expect((await ipc({ op: 'getState' })).runtime.running).toBe(false)
   })
 })

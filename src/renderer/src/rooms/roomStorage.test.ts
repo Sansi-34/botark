@@ -237,6 +237,44 @@ describe('createShardedRoomStorage', () => {
     expect(store.map.size).toBe(0)
   })
 
+  it('sweeps pre-existing crash-orphaned room shards once after rehydrate without touching manifest-referenced shards', () => {
+    const store = makeStorage()
+    const writer = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0 })
+    writer.storage.setItem(KEY, { state: makeState(), version: 0 })
+
+    // Simulate a crash between Phase 1 (dirty shard write) and manifest commit / Phase 2 pruning.
+    store.setItem(roomShardKey(KEY, 'crash-new-room'), JSON.stringify([post('orphan-1')]))
+    store.setItem(`${KEY}:room:%E0%A4%A`, JSON.stringify([post('malformed-key')]))
+    store.setItem('unrelated:key', 'keep')
+    const envelope = JSON.parse(store.getItem(KEY)!) as { roomShards: Record<string, number> }
+    // A manifest-referenced shard whose payload is temporarily unreadable must survive the sweep.
+    envelope.roomShards['corrupt-live'] = 2
+    store.setItem(KEY, JSON.stringify(envelope))
+    store.setItem(roomShardKey(KEY, 'corrupt-live'), '{not-json')
+    store.ops.length = 0
+
+    const reader = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0 })
+    const restored = readState(reader)!
+    expect(restored.state.rooms.find((r) => r.id === 'room-a')?.messages).toHaveLength(2)
+    expect(store.map.has(roomShardKey(KEY, 'crash-new-room'))).toBe(false)
+    expect(store.map.has(`${KEY}:room:%E0%A4%A`)).toBe(false)
+    expect(store.map.has(roomShardKey(KEY, 'room-a'))).toBe(true)
+    expect(store.map.has(roomShardKey(KEY, 'room/"b"'))).toBe(true)
+    expect(store.map.has(roomShardKey(KEY, 'corrupt-live'))).toBe(true)
+    expect(store.getItem('unrelated:key')).toBe('keep')
+    expect(store.ops).toEqual([
+      { op: 'remove', key: roomShardKey(KEY, 'crash-new-room') },
+      { op: 'remove', key: `${KEY}:room:%E0%A4%A` }
+    ])
+
+    // A metadata-only flush after rehydrate does not repeat the global orphan sweep.
+    store.ops.length = 0
+    const renamed = restored.state.rooms.map((r) => (r.id === 'room-a' ? { ...r, title: 'Renamed' } : r))
+    reader.rebindRestored(restored.state.rooms, restored.version)
+    reader.storage.setItem(KEY, { state: { rooms: renamed }, version: 0 })
+    expect(store.ops).toEqual([{ op: 'set', key: KEY }])
+  })
+
   it('compacts an oversized room shard while keeping other rooms intact', () => {
     const store = makeStorage(Infinity, 30_000)
     const persistence = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0 })

@@ -321,4 +321,88 @@ describe('dispatch MCP HTTP server', () => {
 
     expect(onActivity).not.toHaveBeenCalled()
   })
+
+  it('does not execute a delegated task approved after the server was closed', async () => {
+    const token = generateDispatchToken()
+    let resolveConfirm!: (approved: boolean) => void
+    const confirmTask = vi.fn(() => new Promise<boolean>((resolve) => { resolveConfirm = resolve }))
+    const runTask = vi.fn(async () => 'should not run')
+
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [{ accountId: 'acc-1', agentId: 'agent-research' }],
+      listAgents: async () => ALL_AGENTS.slice(0, 1),
+      runTask,
+      shouldConfirmTask: () => true,
+      confirmTask
+    })
+
+    const client = await connectClient(server.mcpUrl, token)
+    const pending = client.callTool({
+      name: 'delegate_task',
+      arguments: { agent_id: 'acc-1:agent-research', task: 'Stale approval' }
+    }).catch(() => undefined)
+    await vi.waitFor(() => expect(confirmTask).toHaveBeenCalledTimes(1))
+
+    await server.close()
+    server = undefined
+    resolveConfirm(true)
+    await pending
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(runTask).not.toHaveBeenCalled()
+  })
+
+  it('declines a delegated task when desktop confirmation exceeds the timeout', async () => {
+    const token = generateDispatchToken()
+    const runTask = vi.fn(async () => 'should not run')
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [{ accountId: 'acc-1', agentId: 'agent-research' }],
+      listAgents: async () => ALL_AGENTS.slice(0, 1),
+      runTask,
+      shouldConfirmTask: () => true,
+      confirmTask: () => new Promise<boolean>(() => undefined),
+      confirmTimeoutMs: 30
+    })
+
+    const client = await connectClient(server.mcpUrl, token)
+    const res = await client.callTool({
+      name: 'delegate_task',
+      arguments: { agent_id: 'acc-1:agent-research', task: 'Unattended approval' }
+    })
+    expect(res.isError).toBe(true)
+    expect(parseToolJson(res)['error']).toBe('declined')
+    expect(runTask).not.toHaveBeenCalled()
+  })
+
+  it('does not open a confirmation dialog if the server closes while listAgents is resolving', async () => {
+    const token = generateDispatchToken()
+    let resolveAgents!: (agents: DispatchGrokAgentOption[]) => void
+    const listAgents = vi.fn(() => new Promise<DispatchGrokAgentOption[]>((resolve) => { resolveAgents = resolve }))
+    const confirmTask = vi.fn(async () => true)
+    const runTask = vi.fn(async () => 'should not run')
+
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [{ accountId: 'acc-1', agentId: 'agent-research' }],
+      listAgents,
+      runTask,
+      shouldConfirmTask: () => true,
+      confirmTask
+    })
+
+    const client = await connectClient(server.mcpUrl, token)
+    const pending = client.callTool({
+      name: 'delegate_task',
+      arguments: { agent_id: 'acc-1:agent-research', task: 'Close during lookup' }
+    }).catch(() => undefined)
+    await vi.waitFor(() => expect(listAgents).toHaveBeenCalledTimes(1))
+
+    await server.close()
+    server = undefined
+    resolveAgents(ALL_AGENTS.slice(0, 1))
+    await pending
+    expect(confirmTask).not.toHaveBeenCalled()
+    expect(runTask).not.toHaveBeenCalled()
+  })
 })

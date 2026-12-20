@@ -132,4 +132,101 @@ describe('DsBotAdapter', () => {
       choice: 'reject'
     })
   })
+
+  it('scopes bound conversation agents to their DS Bot account', async () => {
+    const sentAgents: Array<{ accountId: string; agentId?: string }> = []
+    installBridge(async (req) => {
+      if (req.op === 'listTargets') {
+        return {
+          ok: true,
+          data: req.accountId === 'acc_ds1'
+            ? [{ id: 'bot:alpha', rawId: 'alpha', kind: 'bot', name: 'Alpha' }]
+            : [{ id: 'bot:beta', rawId: 'beta', kind: 'bot', name: 'Beta' }]
+        }
+      }
+      if (req.op === 'sendMessage') {
+        sentAgents.push({ accountId: req.accountId, agentId: req.agentId })
+        return { ok: true, data: { messageId: 'm1', replyText: 'ok' } }
+      }
+      return { ok: true, data: [] }
+    })
+    const adapter = new DsBotAdapter()
+    await adapter.connect('acc_ds1')
+    await adapter.connect('acc_ds2')
+    adapter.bindConversationAgent('bot-shared', 'bot:alpha', 'acc_ds1')
+
+    await adapter.sendMessage({ accountId: 'acc_ds1', conversationId: 'bot-shared', text: 'hi' })
+    await adapter.sendMessage({ accountId: 'acc_ds2', conversationId: 'bot-shared', text: 'hi' })
+
+    expect(sentAgents).toEqual([
+      { accountId: 'acc_ds1', agentId: 'bot:alpha' },
+      { accountId: 'acc_ds2', agentId: 'bot:beta' }
+    ])
+  })
+
+  it('clears bound conversation agents on clearAuth sign-out and when the host handle changes', async () => {
+    const sentAgents: Array<string | undefined> = []
+    let targetId = 'bot:alpha'
+    const bridge = installBridge(async (req) => {
+      if (req.op === 'listTargets') {
+        return { ok: true, data: [{ id: targetId, rawId: targetId, kind: 'bot', name: targetId }] }
+      }
+      if (req.op === 'sendMessage') {
+        sentAgents.push(req.agentId)
+        return { ok: true, data: { messageId: 'm1', replyText: 'ok' } }
+      }
+      return { ok: true, data: [] }
+    })
+    const adapter = new DsBotAdapter()
+    await adapter.connect('acc_ds1')
+    adapter.bindConversationAgent('bot-1', 'bot:alpha', 'acc_ds1')
+    await adapter.sendMessage({ accountId: 'acc_ds1', conversationId: 'bot-1', text: 'first' })
+
+    bridge.emit({ type: 'login', accountId: 'acc_ds1', signedIn: false })
+    await adapter.disconnect('acc_ds1')
+    targetId = 'bot:beta'
+    await adapter.sendMessage({ accountId: 'acc_ds1', conversationId: 'bot-1', text: 'after clearAuth' })
+
+    bridge.emit({
+      type: 'login',
+      accountId: 'acc_ds1',
+      signedIn: true,
+      handle: '192.168.1.50:8642',
+      displayName: 'Office DS Bot'
+    })
+    targetId = 'bot:gamma'
+    await adapter.sendMessage({ accountId: 'acc_ds1', conversationId: 'bot-1', text: 'after host switch' })
+
+    bridge.emit({
+      type: 'login',
+      accountId: 'acc_ds1',
+      signedIn: true,
+      handle: '192.168.1.50:8642',
+      displayName: 'Office DS Bot renamed'
+    })
+    await adapter.sendMessage({ accountId: 'acc_ds1', conversationId: 'bot-1', text: 'same host again' })
+
+    bridge.authStatus.mockResolvedValue({
+      accountId: 'acc_ds1',
+      signedIn: true,
+      mode: 'channel',
+      displayName: 'Office DS Bot',
+      handle: '192.168.1.50:8642'
+    })
+    await adapter.connect('acc_ds1')
+    await adapter.sendMessage({ accountId: 'acc_ds1', conversationId: 'bot-1', text: 'reconnect same host' })
+
+    bridge.authStatus.mockResolvedValue({
+      accountId: 'acc_ds1',
+      signedIn: true,
+      mode: 'channel',
+      displayName: 'Lab DS Bot',
+      handle: '10.0.0.2:8642'
+    })
+    targetId = 'bot:delta'
+    await adapter.connect('acc_ds1')
+    await adapter.sendMessage({ accountId: 'acc_ds1', conversationId: 'bot-1', text: 'reconnect new host' })
+
+    expect(sentAgents).toEqual(['bot:alpha', 'bot:beta', 'bot:gamma', 'bot:gamma', 'bot:gamma', 'bot:delta'])
+  })
 })

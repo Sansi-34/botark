@@ -3,9 +3,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { encrypt, decrypt } = vi.hoisted(() => ({
-  encrypt: vi.fn(async (s: string) => Buffer.from(s, 'utf8')),
-  decrypt: vi.fn(async (b: Buffer) => ({ result: b.toString('utf8'), shouldReEncrypt: false }))
+const { encrypt, decrypt, storage } = vi.hoisted(() => ({
+  encrypt: vi.fn(async (s: string) => Buffer.from(`enc:${s}`, 'utf8')),
+  decrypt: vi.fn(async (b: Buffer) => {
+    const raw = b.toString('utf8')
+    if (!raw.startsWith('enc:')) throw new Error('bad ciphertext')
+    return { result: raw.slice(4), shouldReEncrypt: false }
+  }),
+  storage: { backend: 'gnome_libsecret' as string }
 }))
 const directory = mkdtempSync(join(tmpdir(), 'botark-grok-credentials-'))
 const storePath = join(directory, 'grok-sand-tokens.json')
@@ -15,6 +20,7 @@ vi.mock('electron', () => ({
   BrowserWindow: class {},
   safeStorage: {
     isAsyncEncryptionAvailable: async () => true,
+    getSelectedStorageBackend: () => storage.backend,
     encryptStringAsync: encrypt,
     decryptStringAsync: decrypt
   }
@@ -38,6 +44,7 @@ import type { GrokConnectClient } from './connectClient'
 beforeEach(async () => {
   await clearGrokCredentials('*')
   vi.clearAllMocks()
+  storage.backend = 'gnome_libsecret'
 })
 afterAll(async () => {
   await clearGrokCredentials('*')
@@ -129,6 +136,57 @@ describe('grokSandAuth universal credential parser & wakeable poll', () => {
     expect(tokens.authId).toBe('fast@grok.com')
     expect(Date.now() - start).toBeLessThan(400)
   })
+
+  it('bounds a stalled /auth/poll request so closing the login window settles promptly', async () => {
+    let closed = false
+    const stalledFetch = vi.fn((_url: string, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        if (!init?.signal) return
+        init.signal.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+      })
+    )
+    const pending = pollSandAuth('uuid-stall', 'verifier-stall', {
+      fetchImpl: stalledFetch as unknown as typeof fetch,
+      isAborted: () => closed,
+      requestTimeoutMs: 30
+    })
+    let settled = false
+    void pending.then(
+      () => { settled = true },
+      () => { settled = true }
+    )
+    await vi.waitFor(() => expect(stalledFetch).toHaveBeenCalledOnce())
+    closed = true
+    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 250 })
+    await expect(pending).rejects.toThrow('sand login aborted')
+  })
+
+  it('aborts an in-flight /auth/poll immediately when the login window AbortSignal fires', async () => {
+    const controller = new AbortController()
+    let observedSignal: AbortSignal | null | undefined
+    const stalledFetch = vi.fn((_url: string, init?: RequestInit) => {
+      observedSignal = init?.signal
+      return new Promise<Response>((_resolve, reject) => {
+        if (!init?.signal) return
+        init.signal.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+      })
+    })
+    const pending = pollSandAuth('uuid-abort', 'verifier-abort', {
+      fetchImpl: stalledFetch as unknown as typeof fetch,
+      isAborted: () => controller.signal.aborted,
+      signal: controller.signal
+    })
+    let settled = false
+    void pending.then(
+      () => { settled = true },
+      () => { settled = true }
+    )
+    await vi.waitFor(() => expect(stalledFetch).toHaveBeenCalledOnce())
+    controller.abort()
+    await vi.waitFor(() => expect(settled).toBe(true), { timeout: 150 })
+    expect(observedSignal?.aborted).toBe(true)
+    await expect(pending).rejects.toThrow('sand login aborted')
+  })
 })
 
 const identity = { iss: 'https://fixture.example', sub: 'original' }
@@ -206,4 +264,20 @@ it('invalidates a pending login revision on sign-out and restarts an existing wa
   const oldRevision = grokCredentialRevision('account')
   await clearGrokCredentials('account')
   await expect(replaceGrokCredentials('account', () => original, { expectedRevision: oldRevision })).resolves.toBeNull()
+})
+
+it('never persists Grok tokens with the Linux basic_text fixed-key backend and logs Secret Service guidance', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  try {
+    storage.backend = 'basic_text'
+    const secretTokens = { accessToken: fakeJwt({ sub: 'linux-user', email: 'linux@example.com' }), refreshToken: 'GROK_BASIC_TEXT_SECRET_RT' }
+    await replaceGrokCredentials('linux-basic', () => secretTokens)
+    expect(encrypt).not.toHaveBeenCalled()
+    const diskRaw = readFileSync(storePath, 'utf8')
+    expect(diskRaw).not.toContain('GROK_BASIC_TEXT_SECRET_RT')
+    expect(JSON.parse(diskRaw)).not.toHaveProperty('linux-basic')
+    expect(warn.mock.calls.flat().join(' ')).toMatch(/Secret Service|gnome-keyring|KWallet/)
+  } finally {
+    warn.mockRestore()
+  }
 })

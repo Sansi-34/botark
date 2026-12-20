@@ -9,6 +9,7 @@ import { createMutex } from '@shared/proxyPool'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
 import { proxyFetch } from '../proxyTransport'
+import { rejectLinuxBasicTextBackend } from '../safeStorageGuard'
 import { partitionForAccount } from '../webContentsViewManager'
 import {
   clearCueMainAuth,
@@ -159,6 +160,7 @@ function assertEncryptionAvailable(): void {
 }
 
 async function encryptPayload(plain: string): Promise<string> {
+  rejectLinuxBasicTextBackend(safeStorage)
   assertEncryptionAvailable()
   const buf = safeStorage.encryptString(plain)
   return buf.toString('base64')

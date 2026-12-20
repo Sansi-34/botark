@@ -24,6 +24,14 @@ import {
 } from '@shared/ipc'
 import { readJsonFile, writeJsonAtomicAsync } from './jsonFile'
 import { getProxyView, ProxyConfigUnreadableError } from './muse/accountProxy'
+import { nativeDisplayCopy } from './nativeDisplayCopy'
+import {
+  isLinuxBasicTextBackend,
+  isSafeStorageBackendAvailable,
+  isSafeStorageEncryptionAvailable,
+  keychainUnavailableMessage,
+  linuxBasicTextUnavailableMessage
+} from './safeStorageGuard'
 import { partitionForAccount } from './webContentsViewManager'
 
 const VAULT_FILE = 'bothub-vault.json'
@@ -140,39 +148,31 @@ function validatePublicKey(key: string): string {
   return cleanKey
 }
 
-async function isSafeStorageAvailable(): Promise<boolean> {
-  try {
-    return typeof safeStorage.isAsyncEncryptionAvailable === 'function'
-      ? await safeStorage.isAsyncEncryptionAvailable()
-      : Boolean(safeStorage.isEncryptionAvailable?.())
-  } catch {
-    return false
-  }
-}
-
-export async function isVaultEncryptionAvailable(): Promise<boolean> {
-  try {
-    return await isSafeStorageAvailable() && safeStorage.getSelectedStorageBackend?.() !== 'basic_text'
-  } catch {
-    return false
-  }
+export function isVaultEncryptionAvailable(): Promise<boolean> {
+  return isSafeStorageEncryptionAvailable(safeStorage)
 }
 
 async function encryptPayload(plaintext: string): Promise<string> {
-  const available = await isVaultEncryptionAvailable()
-  if (!available) {
-    throw new Error('系统钥匙串加密（safeStorage）当前不可用，已拒绝明文落盘')
+  if (isLinuxBasicTextBackend(safeStorage)) {
+    throw new Error(linuxBasicTextUnavailableMessage())
   }
-  if (typeof safeStorage.encryptStringAsync === 'function') {
-    const buf = await safeStorage.encryptStringAsync(plaintext)
-    return buf.toString('base64')
+  if (!(await isVaultEncryptionAvailable())) {
+    throw new Error(keychainUnavailableMessage())
   }
-  return safeStorage.encryptString(plaintext).toString('base64')
+  try {
+    if (typeof safeStorage.encryptStringAsync === 'function') {
+      const buf = await safeStorage.encryptStringAsync(plaintext)
+      return buf.toString('base64')
+    }
+    return safeStorage.encryptString(plaintext).toString('base64')
+  } catch (cause) {
+    throw new Error(keychainUnavailableMessage(), { cause })
+  }
 }
 
 async function decryptPayload(encBase64: string): Promise<string> {
   // Allow recovery of legacy ciphertext from the backend that wrote it.
-  const available = await isSafeStorageAvailable()
+  const available = await isSafeStorageBackendAvailable(safeStorage)
   if (!available) {
     throw new Error('系统钥匙串加密（safeStorage）当前不可用，无法解密保险箱数据')
   }
@@ -260,7 +260,7 @@ export function inspectMacCodeSignature(): Promise<MacSignatureInfo> {
   }
   signaturePromise = new Promise<MacSignatureInfo>((resolve) => {
     const exe = process.execPath
-    const appIdx = exe.indexOf('.app/')
+    const appIdx = exe.lastIndexOf('.app/')
     const bundlePath = appIdx > 0 ? exe.slice(0, appIdx + 4) : exe
     let child: ReturnType<typeof spawn>
     try {
@@ -423,7 +423,15 @@ export async function getSecurityVaultStatus(
     keychainAvailable,
     cipherSuite: keychainAvailable
       ? 'OS Keychain · AES-256-GCM (safeStorage)'
-      : '钥匙串未就绪（拒绝明文落盘）',
+      : isLinuxBasicTextBackend(safeStorage)
+        ? nativeDisplayCopy(
+            'Linux 未启用 Secret Service 密钥环（gnome-keyring / KWallet），拒绝 basic_text 明文等效加密',
+            'Linux Secret Service keyring (gnome-keyring / KWallet) unavailable; refusing plaintext-equivalent basic_text encryption'
+          )
+        : nativeDisplayCopy(
+            '钥匙串未就绪（拒绝明文落盘）',
+            'OS keychain unavailable; unlock your keyring and retry (refused to save secrets in plaintext)'
+          ),
     codeSigned: sig.codeSigned,
     signingAuthority: sig.authority,
     rendererSandbox: {

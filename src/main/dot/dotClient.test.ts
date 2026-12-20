@@ -6,6 +6,10 @@ import { proxyFetch } from '../proxyTransport'
 import { upsertDotCredentials } from './dotAuth'
 import {
   closeCelsiusWatcher,
+  createDot,
+  createDotPage,
+  deleteDot,
+  deleteDotPage,
   dotAttachmentsToMedia,
   dotNativeTurnFailure,
   ensureCelsiusWatcher,
@@ -16,6 +20,7 @@ import {
   registerDotRoomAttachment,
   sendAndWatchDotRoomReply,
   streamDotNativeTurn,
+  triggerRoomLivePush,
   uploadDotRoomAttachment
 } from './dotClient'
 import { messageSignature } from './dotNormalizers'
@@ -453,5 +458,202 @@ describe('WS-aware room reply waiting', () => {
     pushCelsius({ type: 'calpico-is-responding-heartbeat', payload: { room_id: 'r1', typing: false } })
     await vi.advanceTimersByTimeAsync(1_500)
     await expect(turn).resolves.toMatchObject({ replies: [expect.objectContaining({ id: 'm-reply', text: 'Hi there!' })] })
+  })
+})
+
+describe('Dot /live stream & write retry safety', () => {
+  it('cancels the /live response body on non-OK responses so sockets are released', async () => {
+    const accountId = 'dot_live_non_ok'
+    seedAccount(accountId)
+    const { patchStoredDotAccount } = await import('./dotAuth')
+    patchStoredDotAccount(accountId, { activeDotId: 'd1', roomId: 'r1' })
+    let cancelled = false
+    const body = new ReadableStream<Uint8Array>({
+      cancel() { cancelled = true }
+    })
+    vi.mocked(proxyFetch).mockResolvedValue(new Response(body, { status: 503 }))
+
+    await triggerRoomLivePush(accountId, 'r1')
+    expect(cancelled).toBe(true)
+  })
+
+  it('delivers a trailing /live SSE event split at any UTF-8 byte boundary without a final newline', async () => {
+    const accountId = 'dot_live_utf8'
+    seedAccount(accountId)
+    const { patchStoredDotAccount } = await import('./dotAuth')
+    patchStoredDotAccount(accountId, { activeDotId: 'd1', roomId: 'r1' })
+    const line = `data: ${JSON.stringify({
+      type: 'calpico-message-add',
+      payload: {
+        room_id: 'r1',
+        message: {
+          id: 'm-utf8',
+          room_id: 'r1',
+          role: 'assistant',
+          content: { text: '你好🌍 Café' },
+          created_at: new Date().toISOString()
+        }
+      }
+    })}`
+    const bytes = new TextEncoder().encode(line)
+    const received: string[] = []
+    const unsub = onDotRealtimeEvent((ev) => {
+      if (ev.type === 'message') received.push(ev.message.text)
+    })
+    try {
+      for (let splitAt = 1; splitAt < bytes.length; splitAt++) {
+        received.length = 0
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes.slice(0, splitAt))
+            controller.enqueue(bytes.slice(splitAt))
+            controller.close()
+          }
+        })
+        vi.mocked(proxyFetch).mockResolvedValue(new Response(stream, { status: 200 }))
+        await triggerRoomLivePush(accountId, 'r1')
+        expect(received, `splitAt=${splitAt}`).toEqual(['你好🌍 Café'])
+      }
+    } finally {
+      unsub()
+    }
+  })
+
+  it('does not retry POST /tbo after a network error where creation may already have landed', async () => {
+    const accountId = 'dot_create_no_retry'
+    seedAccount(accountId)
+    let postCount = 0
+    vi.mocked(proxyFetch).mockImplementation(async (_proxy, url, init) => {
+      const target = String(url)
+      if (target.endsWith('/tbo') && init?.method === 'POST') {
+        postCount += 1
+        if (postCount === 1) throw new Error('socket hang up')
+        return Response.json({ id: 'd-duplicate', display_name: 'My Dot' })
+      }
+      return Response.json({ items: [] })
+    })
+
+    await expect(createDot(accountId, { displayName: 'My Dot' })).rejects.toThrow('socket hang up')
+    expect(postCount).toBe(1)
+  })
+
+  it.each([429, 502, 503, 504])('retries DELETE /tbo and /pages once on pre-execution HTTP %i', async (status) => {
+    vi.useFakeTimers()
+    const accountId = `dot_delete_retry_${status}`
+    seedAccount(accountId)
+    let deleteDotCalls = 0
+    let deletePageCalls = 0
+    vi.mocked(proxyFetch).mockImplementation(async (_proxy, url, init) => {
+      const target = String(url)
+      if (init?.method === 'DELETE' && target.endsWith('/tbo/d-retry')) {
+        deleteDotCalls += 1
+        return deleteDotCalls === 1 ? new Response('busy', { status }) : Response.json({ deleted: true })
+      }
+      if (init?.method === 'DELETE' && target.endsWith('/pages/p-retry')) {
+        deletePageCalls += 1
+        return deletePageCalls === 1 ? new Response('busy', { status }) : Response.json({ deleted: true })
+      }
+      return Response.json({})
+    })
+
+    const dotReq = deleteDot(accountId, 'd-retry')
+    const pageReq = deleteDotPage(accountId, 'p-retry')
+    const dotOutcome = dotReq.then((value) => ({ value }), (error: unknown) => ({ error }))
+    const pageOutcome = pageReq.then((value) => ({ value }), (error: unknown) => ({ error }))
+    await vi.advanceTimersByTimeAsync(1_000)
+    await expect(dotOutcome).resolves.toEqual({ value: { deleted: true } })
+    await expect(pageOutcome).resolves.toEqual({ value: { deleted: true } })
+    expect(deleteDotCalls).toBe(2)
+    expect(deletePageCalls).toBe(2)
+  })
+
+  it('stops after a single DELETE retry when 503 persists', async () => {
+    vi.useFakeTimers()
+    const accountId = 'dot_delete_retry_exhausted'
+    seedAccount(accountId)
+    let calls = 0
+    vi.mocked(proxyFetch).mockImplementation(async () => {
+      calls += 1
+      return new Response('unavailable', { status: 503 })
+    })
+    const req = deleteDotPage(accountId, 'p-still-busy')
+    const outcome = req.catch((err: unknown) => err)
+    await vi.advanceTimersByTimeAsync(1_000)
+    await expect(outcome).resolves.toMatchObject({ name: 'DotApiError', status: 503 })
+    expect(calls).toBe(2)
+  })
+
+  it('never retries DELETE after an ambiguous network error', async () => {
+    const accountId = 'dot_delete_no_network_retry'
+    seedAccount(accountId)
+    let calls = 0
+    vi.mocked(proxyFetch).mockImplementation(async () => {
+      calls += 1
+      throw new Error('socket hang up')
+    })
+    await expect(deleteDot(accountId, 'd-ambiguous')).rejects.toThrow('socket hang up')
+    expect(calls).toBe(1)
+  })
+
+  it('keeps POST /tbo and /pages single-attempt on 429/502/503/504 responses', async () => {
+    const accountId = 'dot_post_no_status_retry'
+    seedAccount(accountId)
+    let postCalls = 0
+    vi.mocked(proxyFetch).mockImplementation(async (_proxy, _url, init) => {
+      if (init?.method === 'POST') {
+        postCalls += 1
+        return new Response('busy', { status: 503 })
+      }
+      return Response.json({ items: [] })
+    })
+    await expect(createDotPage(accountId, 'Single Attempt')).rejects.toMatchObject({ status: 503 })
+    await expect(createDot(accountId, { displayName: 'Single Attempt' })).rejects.toMatchObject({ status: 503 })
+    expect(postCalls).toBe(2)
+  })
+
+  it('still retries an idempotent room message POST once with the same idempotency_token', async () => {
+    vi.useFakeTimers()
+    const accountId = 'dot_room_msg_retry'
+    seedAccount(accountId)
+    const { patchStoredDotAccount } = await import('./dotAuth')
+    patchStoredDotAccount(accountId, { activeDotId: 'd1', roomId: 'r1', threadId: 'thread-1' })
+    const tokens: string[] = []
+    vi.mocked(proxyFetch).mockImplementation(async (_proxy, url, init) => {
+      const target = String(url)
+      if (target.endsWith('/live')) return new Response(null, { status: 204 })
+      if (target.includes('/messaging/rooms/r1/messages')) {
+        if (init?.method === 'POST') {
+          const payload = JSON.parse(String(init.body)) as { idempotency_token?: string }
+          tokens.push(payload.idempotency_token ?? '')
+          if (tokens.length === 1) throw new Error('connection reset')
+          return Response.json({
+            id: 'm-user',
+            room_id: 'r1',
+            role: 'user',
+            content: { text: 'hello' },
+            created_at: new Date().toISOString()
+          })
+        }
+        return Response.json({
+          items: tokens.length >= 2 ? [{
+            id: 'm-reply',
+            room_id: 'r1',
+            role: 'assistant',
+            content: { text: 'Done' },
+            created_at: new Date(Date.now() + 1000).toISOString()
+          }] : []
+        })
+      }
+      return Response.json({})
+    })
+
+    const turn = sendAndWatchDotRoomReply(accountId, {
+      dotId: 'd1', roomId: 'r1', text: 'hello', timeoutMs: 15_000
+    })
+    await vi.advanceTimersByTimeAsync(10_000)
+    await expect(turn).resolves.toMatchObject({ replies: [expect.objectContaining({ id: 'm-reply' })] })
+    expect(tokens).toHaveLength(2)
+    expect(tokens[0]).toBeTruthy()
+    expect(tokens[0]).toBe(tokens[1])
   })
 })

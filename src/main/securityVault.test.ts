@@ -84,14 +84,32 @@ describe('securityVault', () => {
     await expect(setVaultSecret('dot.memory.draft', 'secret')).rejects.toThrow(/safeStorage/)
   })
 
+  it('localizes generic keychain-unavailable errors and status for non-Chinese locales', async () => {
+    encryptionAvailable = false
+    const err = await setVaultSecret('dot.memory.draft', 'secret').catch((e: unknown) => e as Error)
+    expect(err).toBeInstanceOf(Error)
+    expect((err as Error).message).toMatch(/OS keychain encryption \(safeStorage\) is unavailable/)
+    expect((err as Error).message).not.toMatch(/\p{Script=Han}/u)
+    expect((await getSecurityVaultStatus()).cipherSuite).not.toMatch(/\p{Script=Han}/u)
+  })
+
   it('reports the Linux fixed-key fallback as unavailable and refuses to store secrets with it', async () => {
     const path = join(dir, 'bothub-vault.json')
     writeFileSync(path, JSON.stringify({ 'legacy.secret': { enc: Buffer.from('enc:saved').toString('base64'), updatedAtMs: 1 } }))
     useFixedKey = true
     expect((await getSecurityVaultStatus()).keychainAvailable).toBe(false)
     await expect(setVaultSecret('dot.memory.draft', 'secret')).rejects.toThrow(/safeStorage/)
+    await expect(setVaultSecret('dot.memory.draft', 'secret')).rejects.toThrow(/Secret Service|gnome-keyring|KWallet/)
     expect(encrypt).not.toHaveBeenCalled()
+    expect((await getSecurityVaultStatus()).cipherSuite).toMatch(/Secret Service|gnome-keyring|KWallet/)
     await expect(getVaultSecret('legacy.secret')).resolves.toBe('saved')
+  })
+
+  it('wraps Linux Secret Service encryption failures in a clear keychain error without writing plaintext', async () => {
+    encrypt.mockRejectedValueOnce(new Error('The name org.freedesktop.secrets was not provided by any .service files'))
+    await expect(setVaultSecret('dot.memory.draft', 'top-secret')).rejects.toThrow(/safeStorage/)
+    await expect(getVaultSecret('dot.memory.draft')).resolves.toBeNull()
+    expect(readFileSync(join(dir, 'bothub-vault.json'), 'utf8')).not.toContain('top-secret')
   })
 
   it('clears only public keys through renderer IPC', async () => {

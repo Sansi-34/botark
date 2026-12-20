@@ -14,6 +14,7 @@ import { app, safeStorage } from 'electron'
 import type { DsBotTransportMode } from '@shared/ipc'
 import { createMutex } from '@shared/proxyPool'
 import { readJsonFile, writeJsonAtomic } from '../jsonFile'
+import { rejectLinuxBasicTextBackend } from '../safeStorageGuard'
 
 const STORE_FILE = 'dsbot-accounts.json'
 const DEFAULT_MCP_PORT = 8797
@@ -196,6 +197,7 @@ function isEncryptionAvailable(): boolean {
 }
 
 function encryptSecret(secret: string): string {
+  rejectLinuxBasicTextBackend(safeStorage)
   if (!isEncryptionAvailable()) {
     throw new Error('系统钥匙串加密（safeStorage）当前不可用，已拒绝明文保存 DS Bot 凭据')
   }

@@ -117,4 +117,23 @@ describe('inspectMacCodeSignature', () => {
     child.emit('close', null)
     await expect(pending).resolves.toEqual({ codeSigned: false })
   })
+
+  it('inspects the innermost .app bundle when a parent directory also contains .app', async () => {
+    const { inspectMacCodeSignature } = await loadVault()
+    const child = fakeCodesignChild()
+    spawnMock.mockReturnValue(child)
+    const originalExecPath = process.execPath
+    Object.defineProperty(process, 'execPath', {
+      value: '/Users/test/Old Builds.app/BotArk.app/Contents/MacOS/BotArk',
+      configurable: true
+    })
+    try {
+      const pending = inspectMacCodeSignature()
+      expect((spawnMock.mock.calls[0]?.[1] as string[])[2]).toBe('/Users/test/Old Builds.app/BotArk.app')
+      child.emit('close', 1)
+      await pending
+    } finally {
+      Object.defineProperty(process, 'execPath', { value: originalExecPath, configurable: true })
+    }
+  })
 })

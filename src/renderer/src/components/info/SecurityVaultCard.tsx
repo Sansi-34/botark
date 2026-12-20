@@ -1,4 +1,4 @@
-import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useCallback, useEffect, useState } from 'react'
 import {
   CheckCircle2,
@@ -247,6 +247,23 @@ const vaultLabels: Record<string, string> = {
   "secrets-vault": "Memory snapshot and private data vault",
 }
 
+export function keychainEncryptionLabel(
+  status: Pick<SecurityVaultStatus, 'keychainAvailable' | 'cipherSuite'> | null | undefined
+): string {
+  if (!status) return t("Browser preview mode")
+  if (status.keychainAvailable) return t("AES-256-GCM active")
+  if (/basic_text|Secret Service/i.test(status.cipherSuite)) {
+    return desktopCopy(
+      "Linux 密钥环不可用（已拒绝 basic_text 弱加密）",
+      "Linux keyring unavailable (weak encryption refused)"
+    )
+  }
+  return desktopCopy(
+    "系统钥匙串不可用（已拒绝明文保存）",
+    "OS keychain unavailable (plaintext refused)"
+  )
+}
+
 export function SecurityVaultCenter() {
   useDesktopLocale()
   const tr = useT()
@@ -326,7 +343,7 @@ export function SecurityVaultCenter() {
                 status?.keychainAvailable ? 'bg-status-online' : 'bg-status-attention'
               )}
             />
-            {status?.keychainAvailable ? tr("AES-256-GCM active") : tr("Browser preview mode")}
+            {keychainEncryptionLabel(status)}
           </p>
           <p className="mt-0.5 truncate text-[11px] text-ink-muted">
             {status?.cipherSuite ?? 'macOS Keychain · Electron safeStorage'}

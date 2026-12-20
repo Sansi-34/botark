@@ -8,6 +8,12 @@ import { readJsonFile } from '../jsonFile'
 import { applyProxyToPartition, loadAccountProxyUrl, ProxyConfigUnreadableError } from '../muse/accountProxy'
 import { proxyFetch } from '../proxyTransport'
 import { requireValidProxyUrl } from '../proxyUrl'
+import {
+  isLinuxBasicTextBackend,
+  linuxBasicTextUnavailableMessage,
+  rejectLinuxBasicTextBackend
+} from '../safeStorageGuard'
+import { partitionForAccount } from '../webContentsViewManager'
 
 export const DOT_ORIGIN = 'https://chatgpt.com'
 export const DOT_OAUTH_TOKEN_URL = 'https://auth.openai.com/oauth/token'
@@ -65,16 +71,20 @@ export function setDotAccountLifecycle(lifecycle: DotAccountLifecycle): void {
   accountLifecycle = lifecycle
 }
 
-function resolveStorePath(): string {
+function loadElectron(): typeof import('electron') | null {
   try {
     // Allow running in both Electron main process and standalone Node tests
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const electron = require('electron') as typeof import('electron')
-    if (electron?.app?.getPath) {
-      return join(electron.app.getPath('userData'), 'dot-accounts.json')
-    }
+    return require('electron') as typeof import('electron')
   } catch {
-    /* standalone node */
+    return null
+  }
+}
+
+function resolveStorePath(): string {
+  const electron = loadElectron()
+  if (electron?.app?.getPath) {
+    return join(electron.app.getPath('userData'), 'dot-accounts.json')
   }
   if (process.platform === 'darwin') {
     const legacy = join(homedir(), 'Library', 'Application Support', 'bothub', 'dot-accounts.json')
@@ -111,18 +121,12 @@ function getSafeStorage(): {
   ss: typeof import('electron').safeStorage | null
   inElectron: boolean
 } {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const electron = require('electron') as typeof import('electron')
-    const inElectron = Boolean(electron?.app?.getPath)
-    if (electron?.safeStorage?.isEncryptionAvailable?.()) {
-      return { ss: electron.safeStorage, inElectron }
-    }
-    return { ss: null, inElectron }
-  } catch {
-    /* standalone node */
+  const electron = loadElectron()
+  const inElectron = Boolean(electron?.app?.getPath)
+  if (inElectron && electron?.safeStorage?.isEncryptionAvailable?.()) {
+    return { ss: electron.safeStorage, inElectron }
   }
-  return { ss: null, inElectron: false }
+  return { ss: null, inElectron }
 }
 
 export async function resolveDotProxyUrl(accountId: string): Promise<string | undefined> {
@@ -249,8 +253,12 @@ function saveStore(): void {
     const file = resolveStorePath()
     mkdirSync(dirname(file), { recursive: true })
     const { ss, inElectron } = getSafeStorage()
-    if (inElectron && !ss) {
-      console.warn('[dot] safeStorage encryption unavailable; refusing to persist Dot tokens in plaintext')
+    if (inElectron && accountStore.size > 0 && (!ss || isLinuxBasicTextBackend(ss))) {
+      console.warn(
+        isLinuxBasicTextBackend(ss)
+          ? `[dot] ${linuxBasicTextUnavailableMessage()}`
+          : '[dot] safeStorage encryption unavailable; refusing to persist Dot tokens in plaintext'
+      )
       return
     }
     const out: Record<string, PersistedDotAccount> = {}
@@ -424,6 +432,10 @@ export function upsertDotCredentials(
 ): DotStoredAccount {
   ensureStoreLoaded()
   if (revision !== undefined) requireCredentialRevision(accountId, revision)
+  const electron = loadElectron()
+  if (electron?.app?.getPath) {
+    rejectLinuxBasicTextBackend(electron.safeStorage)
+  }
   const prev = accountStore.get(accountId)
   const decoded = decodeChatGptJwt(input.accessToken)
   const chatgptAccountId =
@@ -757,8 +769,8 @@ export async function refreshDotAccessToken(accountId: string): Promise<DotStore
 }
 
 /**
- * Try to extract a ChatGPT web session from the Electron partition `persist:bothub-account-${accountId}`
- * if the user signed in via the interactive login window.
+ * Try to extract a ChatGPT web session from the Electron partition returned by
+ * `partitionForAccount(accountId)` if the user signed in via the interactive login window.
  */
 export async function trySyncFromElectronPartition(
   accountId: string,
@@ -767,12 +779,11 @@ export async function trySyncFromElectronPartition(
 ): Promise<DotStoredAccount | undefined> {
   const revision = getDotCredentialRevision(accountId)
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const electron = require('electron') as typeof import('electron')
+    const electron = loadElectron()
     if (!electron?.session?.fromPartition) return undefined
     await applyProxyToPartition(accountId)
     if (!ownsLoginAttempt() || revision !== getDotCredentialRevision(accountId)) return undefined
-    const ses = electron.session.fromPartition(`persist:bothub-account-${accountId}`)
+    const ses = electron.session.fromPartition(partitionForAccount(accountId))
     const res = await ses.fetch('https://chatgpt.com/api/auth/session', {
       headers: {
         Accept: 'application/json',

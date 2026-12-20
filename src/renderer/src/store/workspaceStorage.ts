@@ -71,6 +71,15 @@ export function createShardedWorkspaceStorage<S extends { messages: Record<strin
     return keys
   }
 
+  const shardBotId = (key: string): string => {
+    const encoded = key.slice(shardPrefix.length)
+    try {
+      return decodeURIComponent(encoded)
+    } catch {
+      return encoded
+    }
+  }
+
   const removeAllShards = (store: StorageLike): void => {
     for (const key of listShardKeys(store)) {
       try { store.removeItem(key) } catch { /* best effort */ }
@@ -84,15 +93,16 @@ export function createShardedWorkspaceStorage<S extends { messages: Record<strin
     minTier = 0
   ): WrittenShard => {
     const key = workspaceShardKey(name, botId)
-    if (minTier === 0) {
-      const json = serializer.serializeBotMessages(list)
-      try {
-        store.setItem(key, json)
-        shardTierByBot.delete(botId)
-        return { source: list, count: Math.min(list.length, opts.maxMessagesPerBot ?? PERSISTED_MESSAGES_PER_BOT) }
-      } catch (error) {
-        if (!isQuotaError(error)) throw error
-      }
+    // Always offer the full-fidelity shard first so a bot compacted under earlier
+    // quota pressure recovers once space frees up; minTier only skips weaker
+    // compacted tiers when the full write still exceeds quota.
+    const json = serializer.serializeBotMessages(list)
+    try {
+      store.setItem(key, json)
+      shardTierByBot.delete(botId)
+      return { source: list, count: Math.min(list.length, opts.maxMessagesPerBot ?? PERSISTED_MESSAGES_PER_BOT) }
+    } catch (error) {
+      if (!isQuotaError(error)) throw error
     }
     for (let tier = Math.max(1, minTier); tier < serializer.compactionTiers; tier++) {
       const compacted = serializer.serializeCompactedBotMessages(list, tier)
@@ -114,21 +124,18 @@ export function createShardedWorkspaceStorage<S extends { messages: Record<strin
     const { state } = value
     const entries = Object.entries(state.messages).filter((entry): entry is [string, ChatMessage[]] => Array.isArray(entry[1]))
     const nextShards = new Map<string, WrittenShard>()
-
-    // Phase 1: write dirty bot shards before publishing the manifest envelope.
-    let needsGlobalCompaction = false
-    for (const [botId, list] of entries) {
-      const prev = writtenShards.get(botId)
-      if (prev && prev.source === list) {
-        nextShards.set(botId, prev)
-        continue
+    const previousShards = new Map<string, string | null>()
+    const trackShard = (shardKey: string): void => {
+      if (!previousShards.has(shardKey)) previousShards.set(shardKey, store.getItem(shardKey))
+    }
+    const rollbackShards = (): void => {
+      for (const [shardKey, previous] of previousShards) {
+        if (previous !== null) continue
+        try { store.removeItem(shardKey) } catch { /* best effort */ }
       }
-      try {
-        nextShards.set(botId, writeBotShard(store, botId, list, shardTierByBot.get(botId) ?? 0))
-      } catch (error) {
-        if (!isQuotaError(error)) throw error
-        needsGlobalCompaction = true
-        break
+      for (const [shardKey, previous] of previousShards) {
+        if (previous === null) continue
+        try { store.setItem(shardKey, previous) } catch { /* best effort */ }
       }
     }
 
@@ -143,52 +150,83 @@ export function createShardedWorkspaceStorage<S extends { messages: Record<strin
       lastEnvelopeJson = envelopeJson
     }
 
-    if (!needsGlobalCompaction) {
-      const manifest: Record<string, number> = {}
-      for (const [botId, shard] of nextShards) manifest[botId] = shard.count
-      try {
-        encodeAndWriteEnvelope(manifest)
-      } catch (error) {
-        if (!isQuotaError(error)) throw error
-        needsGlobalCompaction = true
-      }
-    }
-
-    if (needsGlobalCompaction) {
-      // Origin-wide quota pressure: shrink every bot's shard together.
-      let committed = false
-      for (let tier = 1; tier < serializer.compactionTiers && !committed; tier++) {
+    try {
+      // Phase 1: write dirty bot shards before publishing the manifest envelope.
+      let needsGlobalCompaction = false
+      for (const [botId, list] of entries) {
+        const prev = writtenShards.get(botId)
+        if (prev && prev.source === list) {
+          nextShards.set(botId, prev)
+          continue
+        }
         try {
-          const manifest: Record<string, number> = {}
-          const rewritten = new Map<string, WrittenShard>()
-          for (const [botId, list] of entries) {
-            if (tier === serializer.compactionTiers - 1) {
-              store.removeItem(workspaceShardKey(name, botId))
-              continue
-            }
-            const shard = writeBotShard(store, botId, list, tier)
-            rewritten.set(botId, shard)
-            manifest[botId] = shard.count
-          }
-          for (const key of listShardKeys(store)) {
-            const botId = decodeURIComponent(key.slice(shardPrefix.length))
-            if (!(botId in manifest)) store.removeItem(key)
-          }
-          encodeAndWriteEnvelope(manifest, tier)
-          nextShards.clear()
-          for (const [botId, shard] of rewritten) nextShards.set(botId, shard)
-          committed = true
+          trackShard(workspaceShardKey(name, botId))
+          nextShards.set(botId, writeBotShard(store, botId, list, shardTierByBot.get(botId) ?? 0))
         } catch (error) {
           if (!isQuotaError(error)) throw error
+          needsGlobalCompaction = true
+          break
         }
       }
-      if (!committed) throw new DOMException('Storage is full', 'QuotaExceededError')
+
+      if (!needsGlobalCompaction) {
+        const manifest: Record<string, number> = {}
+        for (const [botId, shard] of nextShards) manifest[botId] = shard.count
+        try {
+          encodeAndWriteEnvelope(manifest)
+        } catch (error) {
+          if (!isQuotaError(error)) throw error
+          needsGlobalCompaction = true
+        }
+      }
+
+      if (needsGlobalCompaction) {
+        // Origin-wide quota pressure: shrink every bot's shard together.
+        let committed = false
+        for (let tier = 1; tier < serializer.compactionTiers && !committed; tier++) {
+          try {
+            const manifest: Record<string, number> = {}
+            const rewritten = new Map<string, WrittenShard>()
+            for (const [botId, list] of entries) {
+              const shardKey = workspaceShardKey(name, botId)
+              trackShard(shardKey)
+              if (tier === serializer.compactionTiers - 1) {
+                store.removeItem(shardKey)
+                continue
+              }
+              const shard = writeBotShard(store, botId, list, tier)
+              rewritten.set(botId, shard)
+              manifest[botId] = shard.count
+            }
+            for (const key of listShardKeys(store)) {
+              const botId = shardBotId(key)
+              if (!(botId in manifest)) {
+                trackShard(key)
+                store.removeItem(key)
+              }
+            }
+            encodeAndWriteEnvelope(manifest, tier)
+            nextShards.clear()
+            for (const [botId, shard] of rewritten) nextShards.set(botId, shard)
+            committed = true
+          } catch (error) {
+            if (!isQuotaError(error)) throw error
+          }
+        }
+        if (!committed) throw new DOMException('Storage is full', 'QuotaExceededError')
+      }
+    } catch (error) {
+      // A failed flush must never leave the committed manifest pointing at
+      // shards that were compacted or deleted before the envelope write failed.
+      rollbackShards()
+      shardTierByBot.clear()
+      throw error
     }
 
     // Phase 2: prune shards for deleted bots (and any orphans on first flush).
     if (!prunedOrphans) {
       for (const key of listShardKeys(store)) {
-        const botId = decodeURIComponent(key.slice(shardPrefix.length))
+        const botId = shardBotId(key)
         if (!nextShards.has(botId)) {
           try { store.removeItem(key) } catch { /* best effort */ }
         }

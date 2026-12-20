@@ -1,7 +1,7 @@
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { HarkBrowserCard } from '../hark/HarkBrowserCard'
 import { MuseBrowserCard } from '../muse/MuseBrowserCard'
-import { lazy, memo, Suspense, useCallback } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useRef } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import type { AttachmentMeta, PlatformId } from '@adapters/types'
 import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
@@ -16,6 +16,7 @@ import { useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { ChatHeader } from './ChatHeader'
 import { Composer } from './Composer'
+import { createComposerDraftStore, type ComposerDraftStore } from './composerDraftStore'
 import { TranscriptSearchBar } from './TranscriptSearchBar'
 import { focusChatMessage, MessageList } from './MessageList'
 import { WebSessionPane } from './WebSessionPane'
@@ -132,6 +133,18 @@ export function ChatArea() {
 
   const activeAccount = accounts.find((account) => account.id === bot?.activeAccountId)
   const botId = bot?.id
+  const allBots = useBotStore((s) => s.bots)
+  const allAccounts = useBotStore((s) => s.accounts)
+  const composerDraftsRef = useRef<ComposerDraftStore | null>(null)
+  if (!composerDraftsRef.current) composerDraftsRef.current = createComposerDraftStore()
+  const composerDrafts = composerDraftsRef.current
+
+  useEffect(() => {
+    composerDrafts.prune({
+      botIds: new Set(allBots.map((b) => b.id)),
+      accountIds: new Set(Object.keys(allAccounts))
+    })
+  }, [allBots, allAccounts, composerDrafts])
 
   const onSend = useCallback(
     (text: string, attachments: AttachmentMeta[] = []) => {
@@ -220,6 +233,8 @@ export function ChatArea() {
     activeAccount?.status === 'attention'
   const showWebSession =
     webSessionOpen && !!activeAccount && getPlatformInspector(bot.platformId).supportsWebSession
+  const conversationKey = JSON.stringify([bot.id, bot.activeAccountId, bot.activeSessionId, bot.hermesSessionKey, bot.selectedAgentId])
+  const draftTarget = composerDrafts.resolveDraftTarget({ bot, messages, typing })
   const latestMuseReply = bot.platformId === 'meta-muse'
     ? messages.findLast((message) => message.role === 'bot' && message.accountId === activeAccount?.id)
     : undefined
@@ -244,7 +259,7 @@ export function ChatArea() {
           <ChatWebSession key={`${bot.id}:${activeAccount.id}`} bot={bot} account={activeAccount} />
         ) : (
           <>
-            <TranscriptSearchBar key={JSON.stringify([bot.id, bot.activeAccountId, bot.activeSessionId, bot.hermesSessionKey, bot.selectedAgentId])}
+            <TranscriptSearchBar key={conversationKey}
               conversationId={bot.id} messages={messages} focusMessage={focusChatMessage} />
             {bot.platformId === 'hark' && activeAccount && canSend && (
               <HarkBrowserCard key={JSON.stringify([activeAccount.id, bot.activeSessionId])}
@@ -275,24 +290,28 @@ export function ChatArea() {
                 agentId={bot.selectedAgentId}
               />
             )}
-            <ChatComposer
-              key={bot.id}
-              bot={bot}
-              account={activeAccount}
-              typing={typing}
-              onSend={onSend}
-              onCancel={onCancel}
-              onConnect={onConnect}
-              onMuseLogin={onMuseLogin}
-              onGrokLogin={onGrokLogin}
-              onHarkLogin={onHarkLogin}
-              onDotLogin={onDotLogin}
-              onAntigravityLogin={onAntigravityLogin}
-              onCueLogin={onCueLogin}
-              hideNotice={needsPlatformLogin && messages.length === 0 && !typing}
-            />
           </>
         )}
+        <div className={showWebSession && activeAccount ? 'hidden' : 'contents'}>
+          <ChatComposer
+            key={draftTarget.instanceKey}
+            draftKey={draftTarget.draftKey}
+            draftStore={composerDrafts}
+            bot={bot}
+            account={activeAccount}
+            typing={typing}
+            onSend={onSend}
+            onCancel={onCancel}
+            onConnect={onConnect}
+            onMuseLogin={onMuseLogin}
+            onGrokLogin={onGrokLogin}
+            onHarkLogin={onHarkLogin}
+            onDotLogin={onDotLogin}
+            onAntigravityLogin={onAntigravityLogin}
+            onCueLogin={onCueLogin}
+            hideNotice={needsPlatformLogin && messages.length === 0 && !typing}
+          />
+        </div>
       </div>
       {activeDocument && !showWebSession && (
         <DocumentCanvasPane

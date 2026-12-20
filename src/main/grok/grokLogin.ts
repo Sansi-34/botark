@@ -134,6 +134,7 @@ export async function openGrokLoginWindow(
   const { verifier, challenge, uuid } = createPkce()
   const deepUrl = sandLoginUrl(challenge, uuid)
   const pollWake = createSandPollWake()
+  const pollAbort = new AbortController()
 
   let settling = false
   let aborted = false
@@ -171,6 +172,8 @@ export async function openGrokLoginWindow(
     if (settling || aborted) return
     if (!accessToken || accessToken.length < 20) return
     settling = true
+    pollAbort.abort()
+    pollWake.wake()
     if (activeLogins.get(accountId) === flight) activeLogins.delete(accountId)
     cleanupTimersAndPopups()
 
@@ -196,6 +199,7 @@ export async function openGrokLoginWindow(
     if (aborted || settling) return
     silentAbort = silent
     aborted = true
+    pollAbort.abort()
     pollWake.wake()
     cleanupTimersAndPopups()
     if (win && !win.isDestroyed()) {
@@ -215,6 +219,7 @@ export async function openGrokLoginWindow(
   void pollSandAuth(uuid, verifier, {
     accountId,
     isAborted: () => aborted || settling,
+    signal: pollAbort.signal,
     maxAttempts: 180,
     wake: pollWake
   })
@@ -453,6 +458,7 @@ export async function openGrokLoginWindow(
     const wasSettling = settling
     const wasSilent = silentAbort
     aborted = true
+    pollAbort.abort()
     if (activeLogins.get(accountId) === flight) activeLogins.delete(accountId)
     cleanupTimersAndPopups()
     pollWake.wake()

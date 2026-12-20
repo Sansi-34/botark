@@ -141,4 +141,38 @@ describe('MarkdownText KaTeX rendering (#166)', () => {
     expect(html).toContain('$a_1 + a_2$')
     expect(html).not.toContain('class="katex"')
   })
+
+  it('renders adjacent inline formulas like $a$$b$ as separate KaTeX spans instead of a parse error', () => {
+    const html = renderMd('比较 $a$$b$ 与 $x_i$$y_i$ 两项')
+    expect(countOccurrences(html, 'class="katex"')).toBe(4)
+    expect(html).not.toContain('katex-error')
+  })
+
+  it('renders inline math inside link labels, italic, and strikethrough spans', () => {
+    const html = renderMd([
+      '[Euler $e^{i\\pi}+1=0$](https://example.com), *inline $x^2$*, and ~~old $y^2$~~',
+      '[https://example.com/$path$ and `workspace/a.md`](https://example.com/$path$)'
+    ].join('\n'))
+    expect(countOccurrences(html, 'class="katex"')).toBe(4)
+    expect(html).toContain('href="https://example.com"')
+    expect(html).not.toContain('$e^{i')
+    expect(html).not.toContain('$x^2$')
+    expect(html).not.toContain('$y^2$')
+    expect(countOccurrences(html, '<a ')).toBe(2)
+    expect(html).not.toContain('<button')
+  })
+
+  it('blocks javascript URLs and HTML extension commands in KaTeX while preserving currency text', () => {
+    const html = renderMd([
+      'Cost US$100, from $5 and $10 to $1,000.00 (escaped \\$5).',
+      'Unsafe $\\href{javascript:alert(1)}{click}$ and $\\htmlClass{injected}{x}$ and $\\includegraphics{https://evil.test/x}$.'
+    ].join('\n'))
+    expect(html).toContain('US$100')
+    expect(html).toContain('$5 and $10')
+    expect(html).toContain('$1,000.00')
+    expect(html).toContain('(escaped $5)')
+    expect(html).not.toContain('javascript:')
+    expect(html).not.toContain('injected')
+    expect(html).not.toContain('evil.test')
+  })
 })

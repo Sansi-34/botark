@@ -4,6 +4,7 @@ import { Check, Copy, Download, FileCode, FileText, Maximize2, Minimize2, Refres
 import { Dialog } from '@/components/ui/Dialog'
 import { Button } from '@/components/ui/Button'
 import { MarkdownText } from './MarkdownText'
+import { fetchPlatformMediaBytes, isGeminiWebMediaHost } from './MediaPreview'
 import { getBridge } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { t } from '@/lib/i18n'
@@ -147,6 +148,23 @@ async function loadDocument(target: NativeDocumentTarget): Promise<DocumentConte
   }
 
   const isMuseUrl = target.platformId === 'meta-muse' || /^https?:\/\/(?:[^/]*\.)?muse\.ai\//i.test(rawPath)
+
+  const isGeminiWebDoc =
+    target.platformId === 'gemini-web' || (!target.platformId && isGeminiWebMediaHost(rawPath))
+  const isCueDoc =
+    target.platformId === 'cue' ||
+    (!target.platformId && /^https?:\/\/(?:[^/]*\.)?(?:cue\.im|manus\.im|manus\.ai|manuscdn\.com)\//i.test(rawPath))
+  if (/^data:/i.test(rawPath) || isGeminiWebDoc || isCueDoc) {
+    const fetched = await fetchPlatformMediaBytes(target.accountId, {
+      kind: 'file',
+      path: rawPath,
+      name: target.title,
+      imageId: target.artifactId,
+      mimeType: target.mimeType
+    }, { agentId: target.agentId, sessionId: target.sessionId })
+    if (!fetched) throw new Error(t('Document preview is unavailable'))
+    return downloadedContent(fetched, target, 'text/plain')
+  }
 
   if ((isHttpUrl || isDotFileId) && bridge?.dot?.rpc && target.platformId !== 'hark' && !isMuseUrl) {
     const dotRes = await bridge.dot.rpc({
@@ -547,7 +565,9 @@ export function DocumentCanvasPane({
                   accountId: target.accountId,
                   title: label || path.split('/').pop() || 'Document',
                   path,
-                  platformId: target.platformId
+                  platformId: target.platformId,
+                  agentId: target.agentId,
+                  sessionId: target.sessionId
                 })
               }
             />

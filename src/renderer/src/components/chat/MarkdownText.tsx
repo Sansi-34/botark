@@ -266,10 +266,6 @@ function findInlineMathClose(text: string, from: number, singleDollar: boolean):
       cursor = found + 1
       continue
     }
-    if (text[found + 1] === '$') {
-      cursor = found + 2
-      continue
-    }
     // A single-$ span cannot contain bare interior dollars or close after whitespace / before a digit (currency guard).
     if (found === from || /\s/.test(text[found - 1]!) || /[0-9]/.test(text[found + 1] ?? '')) return -1
     if (text.slice(from, found).includes('\n\n')) return -1
@@ -364,7 +360,8 @@ function renderInline(
   onFileLinkClick?: (path: string, label: string) => void,
   suppressWorkspaceImages?: boolean,
   onLinkClick?: (href: string, label: string) => boolean,
-  handlers?: HandlerUsage
+  handlers?: HandlerUsage,
+  inLinkLabel = false
 ): ReactNode[] {
   const nodes: ReactNode[] = []
   const scanLink = createInlineLinkScanner(text)
@@ -415,7 +412,7 @@ function renderInline(
       }
       case '[':
       case '!': {
-        if (match[0] === '!' && text[start + 1] !== '[') continue
+        if (inLinkLabel || (match[0] === '!' && text[start + 1] !== '[')) continue
         const candidate = scanLink(start)
         link = candidate ?? undefined
         if (link) end = link.end
@@ -453,8 +450,10 @@ function renderInline(
         if (nextBacktick > start + 1) end = nextBacktick + 1
         break
       case 'h':
-        bareUrl.lastIndex = start
-        if (bareUrl.test(text)) end = bareUrl.lastIndex
+        if (!inLinkLabel) {
+          bareUrl.lastIndex = start
+          if (bareUrl.test(text)) end = bareUrl.lastIndex
+        }
         break
     }
     if (end === start) continue
@@ -498,8 +497,8 @@ function renderInline(
         if (!suppressWorkspaceImages) {
           const cleanPath = url.replace(/^\/?fs\/raw\//i, '').replace(/^\/+/, '')
           const label = alt || cleanPath.split('/').pop() || cleanPath
+          if (handlers) handlers.used = true
           if (onFileLinkClick) {
-            if (handlers) handlers.used = true
             nodes.push(
               <button
                 key={`${keyPrefix}-wimg-${i}`}
@@ -518,8 +517,10 @@ function renderInline(
         nodes.push(text.slice(start, end))
       }
     } else if (link) {
+      const renderLabel = (suffix: string) =>
+        renderInline(label, `${keyPrefix}-${suffix}-${i}`, undefined, suppressWorkspaceImages, undefined, undefined, true)
       if (/^https?:\/\//i.test(href)) {
-        if (onLinkClick && handlers) handlers.used = true
+        if (handlers) handlers.used = true
         nodes.push(
           <a
             key={`${keyPrefix}-a-${i}`}
@@ -533,80 +534,103 @@ function renderInline(
             }}
             className="font-medium text-accent-600 underline decoration-accent-600/40 underline-offset-2 hover:decoration-accent-600"
           >
-            {label}
+            {renderLabel('a')}
           </a>
         )
       } else if (
-        onFileLinkClick &&
-        (href.startsWith('workspace/') ||
-          /^(sediment|dotfile|dotatt|harkatt|harkfile|grokatt|grokstore|grokdoc):\/\//i.test(href) ||
-          /\.(md|markdown|txt|json|csv|html|htm|pdf|png|jpe?g|gif|webp|svg|py|ts|tsx|js|sh|sql|yaml|yml)$/i.test(href))
+        href.startsWith('workspace/') ||
+        /^(sediment|dotfile|dotatt|harkatt|harkfile|grokatt|grokstore|grokdoc):\/\//i.test(href) ||
+        /\.(md|markdown|txt|json|csv|html|htm|pdf|png|jpe?g|gif|webp|svg|py|ts|tsx|js|sh|sql|yaml|yml)$/i.test(href)
       ) {
         if (handlers) handlers.used = true
-        nodes.push(
-          <button
-            key={`${keyPrefix}-f-${i}`}
-            type="button"
-            onClick={() => onFileLinkClick(href.replace(/^\/+/, ''), label)}
-            className="inline-flex items-center gap-1 rounded-md border border-line bg-accent-50/80 px-2 py-0.5 font-mono text-[12px] font-medium text-accent-600 transition-colors hover:bg-accent-100"
-          >
-            📄 {label}
-          </button>
-        )
+        if (onFileLinkClick) {
+          nodes.push(
+            <button
+              key={`${keyPrefix}-f-${i}`}
+              type="button"
+              onClick={() => onFileLinkClick(href.replace(/^\/+/, ''), label)}
+              className="inline-flex items-center gap-1 rounded-md border border-line bg-accent-50/80 px-2 py-0.5 font-mono text-[12px] font-medium text-accent-600 transition-colors hover:bg-accent-100"
+            >
+              📄 {renderLabel('f')}
+            </button>
+          )
+        } else if (onLinkClick) {
+          nodes.push(
+            <button
+              key={`${keyPrefix}-act-${i}`}
+              type="button"
+              onClick={() => onLinkClick(href, label)}
+              className="font-medium text-accent-600 underline decoration-accent-600/40 underline-offset-2 hover:decoration-accent-600"
+            >
+              {renderLabel('act')}
+            </button>
+          )
+        } else {
+          nodes.push(renderLabel('l'))
+        }
       } else if (href.startsWith('#hark:') || href.startsWith('hark:')) {
         nodes.push(
           <span
             key={`${keyPrefix}-hk-${i}`}
             className="inline-flex items-center gap-1 rounded-full border border-accent-600/30 bg-accent-50 px-2.5 py-0.5 text-[12px] font-medium text-accent-600"
           >
-            ⚡ {label}
+            ⚡ {renderLabel('hk')}
           </span>
         )
-      } else if (onLinkClick && href) {
+      } else if (href) {
         if (handlers) handlers.used = true
-        nodes.push(
-          <button
-            key={`${keyPrefix}-act-${i}`}
-            type="button"
-            onClick={() => onLinkClick(href, label)}
-            className="font-medium text-accent-600 underline decoration-accent-600/40 underline-offset-2 hover:decoration-accent-600"
-          >
-            {label}
-          </button>
-        )
+        if (onLinkClick) {
+          nodes.push(
+            <button
+              key={`${keyPrefix}-act-${i}`}
+              type="button"
+              onClick={() => onLinkClick(href, label)}
+              className="font-medium text-accent-600 underline decoration-accent-600/40 underline-offset-2 hover:decoration-accent-600"
+            >
+              {renderLabel('act')}
+            </button>
+          )
+        } else {
+          nodes.push(renderLabel('l'))
+        }
       } else {
-        nodes.push(label)
+        nodes.push(renderLabel('l'))
       }
     } else if (token.startsWith('**')) {
       nodes.push(
         <strong key={`${keyPrefix}-b-${i}`} className="font-semibold text-ink">
-          {renderInline(token.slice(2, -2), `${keyPrefix}-b-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers)}
+          {renderInline(token.slice(2, -2), `${keyPrefix}-b-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers, inLinkLabel)}
         </strong>
       )
     } else if (token.startsWith('~~')) {
       nodes.push(
         <del key={`${keyPrefix}-s-${i}`} className="text-ink-muted line-through">
-          {token.slice(2, -2)}
+          {renderInline(token.slice(2, -2), `${keyPrefix}-s-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers, inLinkLabel)}
         </del>
       )
     } else if (token.startsWith('`')) {
       const inner = token.slice(1, -1)
-      if (
-        onFileLinkClick &&
-        (inner.startsWith('workspace/') || /^[\w./-]+\.(md|markdown|html|json|csv|txt|py|ts|tsx|js)$/i.test(inner))
-      ) {
+      if (!inLinkLabel && (inner.startsWith('workspace/') || /^[\w./-]+\.(md|markdown|html|json|csv|txt|py|ts|tsx|js)$/i.test(inner))) {
         if (handlers) handlers.used = true
-        nodes.push(
-          <button
-            key={`${keyPrefix}-fc-${i}`}
-            type="button"
-            onClick={() => onFileLinkClick(inner.replace(/^\/+/, ''), inner)}
-            title={desktopCopy("点击原生打开预览", "Click to open a raw preview")}
-            className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[0.9em] text-accent-600 underline decoration-dotted underline-offset-2 hover:bg-hover"
-          >
-            {inner}
-          </button>
-        )
+        if (onFileLinkClick) {
+          nodes.push(
+            <button
+              key={`${keyPrefix}-fc-${i}`}
+              type="button"
+              onClick={() => onFileLinkClick(inner.replace(/^\/+/, ''), inner)}
+              title={desktopCopy("点击原生打开预览", "Click to open a raw preview")}
+              className="rounded bg-sunken px-1.5 py-0.5 font-mono text-[0.9em] text-accent-600 underline decoration-dotted underline-offset-2 hover:bg-hover"
+            >
+              {inner}
+            </button>
+          )
+        } else {
+          nodes.push(
+            <code key={`${keyPrefix}-c-${i}`} className="rounded bg-sunken px-1 py-0.5 font-mono text-[0.9em]">
+              {inner}
+            </code>
+          )
+        }
       } else {
         nodes.push(
           <code key={`${keyPrefix}-c-${i}`} className="rounded bg-sunken px-1 py-0.5 font-mono text-[0.9em]">
@@ -617,11 +641,11 @@ function renderInline(
     } else if (token.startsWith('*')) {
       nodes.push(
         <em key={`${keyPrefix}-i-${i}`} className="italic">
-          {token.slice(1, -1)}
+          {renderInline(token.slice(1, -1), `${keyPrefix}-i-${i}`, onFileLinkClick, suppressWorkspaceImages, onLinkClick, handlers, inLinkLabel)}
         </em>
       )
     } else if (/^https?:\/\//i.test(token)) {
-      if (onLinkClick && handlers) handlers.used = true
+      if (handlers) handlers.used = true
       nodes.push(
         <a
           key={`${keyPrefix}-u-${i}`}
@@ -1053,7 +1077,7 @@ function saveStreamCursor(cursor: MarkdownStreamCursor): void {
  */
 export function renderMarkdownBlocks(text: string, options: MarkdownBlockOptions): ReactNode[] {
   const suppress = options.suppressWorkspaceImages ? 1 : 0
-  const neutralFlags = `${options.locale}|0|${suppress}|0`
+  const neutralFlags = `${options.locale}|neutral|${suppress}`
   const flags = `${options.locale}|${handlerId(options.onFileLinkClick)}|${suppress}|${handlerId(options.onLinkClick)}`
   const hasCr = text.includes('\r')
   const hasHatch = text.includes('[[hatch_widget:')

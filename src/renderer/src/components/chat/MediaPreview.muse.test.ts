@@ -26,6 +26,28 @@ describe('Muse generated image deduplication & card layout (#169)', () => {
     expect(getMessageMedia({ role: 'user', media, text: '' })).toEqual([])
   })
 
+  it('ignores markdown image syntax inside fenced code blocks and inline code spans', () => {
+    const text = [
+      'Inline example `![inline](workspace/inline.png)` and ``![double](workspace/double.png)``.',
+      'Unmatched ` backtick on one line does not hide real images below.',
+      '',
+      '```markdown',
+      '![fenced](workspace/fenced.png)',
+      '```',
+      '',
+      '~~~md',
+      '![tilde](workspace/tilde.png)',
+      '~~~',
+      '',
+      '![real](workspace/real.png)',
+      '',
+      '```',
+      '![unclosed-streaming](workspace/streaming.png)'
+    ].join('\n')
+    const parts = getMessageMedia({ role: 'bot', text })
+    expect(parts.map((p) => p.path)).toEqual(['workspace/real.png'])
+  })
+
   it('collapses duplicate Muse fs/raw and workspace paths across streaming deltas and final history replies', () => {
     const bot = { id: 'bot_muse', selectedAgentId: undefined }
     const base: ChatMessage = {
