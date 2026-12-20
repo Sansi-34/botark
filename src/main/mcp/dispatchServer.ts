@@ -104,6 +104,38 @@ function writeJson(res: import('node:http').ServerResponse, status: number, body
   res.end(payload)
 }
 
+interface ActionResult {
+  status: number
+  payload: Record<string, unknown>
+  isError?: boolean
+}
+
+class PayloadTooLargeError extends Error {}
+class InvalidJsonError extends Error {}
+
+async function readJsonBody(req: import('node:http').IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const raw of req) {
+    const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw)
+    total += chunk.byteLength
+    if (total > maxBytes) throw new PayloadTooLargeError()
+    chunks.push(chunk)
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim()
+  if (!text) return {}
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new InvalidJsonError()
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new InvalidJsonError()
+  }
+  return parsed as Record<string, unknown>
+}
+
 export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<RunningDispatchServer> {
   const registry = deps.registry ?? new DispatchTaskRegistry()
   const maxWaitMs = deps.maxWaitMs ?? DISPATCH_MAX_WAIT_MS
@@ -115,48 +147,54 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
   const inFlight = new Map<string, AbortController>()
   let closed = false
 
-  const handleToolCall = async (name: string, args: Record<string, unknown>): Promise<CallToolResult> => {
+  const executeAction = async (name: string, args: Record<string, unknown>): Promise<ActionResult> => {
     if (name === 'list_agents') {
       const allowlist = deps.getAllowlist()
-      if (allowlist.length === 0) return jsonResult({ agents: [] })
+      if (allowlist.length === 0) return { status: 200, payload: { agents: [] } }
       const agents = await deps.listAgents(allowlist)
-      return jsonResult({
-        agents: agents.map((agent) => ({
-          id: agent.id,
-          name: agent.name,
-          description: agent.description,
-          ...(agent.platform ? { platform: agent.platform } : {})
-        }))
-      })
+      return {
+        status: 200,
+        payload: {
+          agents: agents.map((agent) => ({
+            id: agent.id,
+            name: agent.name,
+            description: agent.description,
+            ...(agent.platform ? { platform: agent.platform } : {})
+          }))
+        }
+      }
     }
 
     if (name === 'delegate_task') {
       if (closed) {
-        return jsonResult(
-          { error: 'server_closed', message: 'The BotArk connector is stopped.' },
-          true
-        )
+        return {
+          status: 503,
+          isError: true,
+          payload: { error: 'server_closed', message: 'The BotArk connector is stopped.' }
+        }
       }
       const target = resolveAllowedTarget(args['agent_id'], deps.getAllowlist())
       if (!target) {
-        return jsonResult(
-          {
+        return {
+          status: 403,
+          isError: true,
+          payload: {
             error: 'agent_not_allowed',
             message: 'This agent_id is not in the BotArk connector allowlist. Call list_agents to see allowed agents.'
-          },
-          true
-        )
+          }
+        }
       }
       const rawTask = args['task']
       const task = typeof rawTask === 'string' ? rawTask.trim() : ''
       if (!task || task.length > DISPATCH_MAX_TASK_CHARS) {
-        return jsonResult(
-          {
+        return {
+          status: 400,
+          isError: true,
+          payload: {
             error: 'invalid_task',
             message: `task must be a non-empty string up to ${DISPATCH_MAX_TASK_CHARS} characters.`
-          },
-          true
-        )
+          }
+        }
       }
 
       if (deps.shouldConfirmTask?.() && deps.confirmTask) {
@@ -168,10 +206,11 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
           /* fall back to the id for the approval prompt */
         }
         if (closed) {
-          return jsonResult(
-            { error: 'server_closed', message: 'The BotArk connector was stopped before this task was confirmed.' },
-            true
-          )
+          return {
+            status: 503,
+            isError: true,
+            payload: { error: 'server_closed', message: 'The BotArk connector was stopped before this task was confirmed.' }
+          }
         }
         let confirmTimer: ReturnType<typeof setTimeout> | undefined
         const approved = await Promise.race([
@@ -182,25 +221,28 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
           })
         ]).finally(() => clearTimeout(confirmTimer))
         if (closed) {
-          return jsonResult(
-            { error: 'server_closed', message: 'The BotArk connector was stopped before this task was confirmed.' },
-            true
-          )
+          return {
+            status: 503,
+            isError: true,
+            payload: { error: 'server_closed', message: 'The BotArk connector was stopped before this task was confirmed.' }
+          }
         }
         if (!approved) {
-          return jsonResult(
-            { error: 'declined', message: 'The user declined this task on the BotArk desktop.' },
-            true
-          )
+          return {
+            status: 403,
+            isError: true,
+            payload: { error: 'declined', message: 'The user declined this task on the BotArk desktop.' }
+          }
         }
         if (!resolveAllowedTarget(canonicalDispatchAgentId(target.accountId, target.agentId), deps.getAllowlist())) {
-          return jsonResult(
-            {
+          return {
+            status: 403,
+            isError: true,
+            payload: {
               error: 'agent_not_allowed',
               message: 'This agent_id is not in the BotArk connector allowlist. Call list_agents to see allowed agents.'
-            },
-            true
-          )
+            }
+          }
         }
       }
 
@@ -239,22 +281,38 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
       ])
       clearTimeout(timer)
       deps.onActivity?.()
-      return jsonResult(registry.view(taskId) ?? { task_id: taskId, status: 'running' })
+      const view = registry.view(taskId) ?? { task_id: taskId, status: 'running' as const }
+      return {
+        status: view.status === 'running' ? 202 : 200,
+        payload: view as unknown as Record<string, unknown>
+      }
     }
 
     if (name === 'get_task_result') {
       const rawId = args['task_id']
       if (typeof rawId !== 'string' || !rawId.trim() || rawId.length > 128) {
-        return jsonResult({ error: 'invalid_task_id', message: 'task_id must be a non-empty string.' }, true)
+        return {
+          status: 400,
+          isError: true,
+          payload: { error: 'invalid_task_id', message: 'task_id must be a non-empty string.' }
+        }
       }
       const view = registry.view(rawId.trim())
       if (!view) {
-        return jsonResult({ task_id: rawId.trim(), status: 'not_found', error: 'Task not found or expired.' })
+        return {
+          status: 404,
+          payload: { task_id: rawId.trim(), status: 'not_found', error: 'Task not found or expired.' }
+        }
       }
-      return jsonResult(view)
+      return { status: 200, payload: view as unknown as Record<string, unknown> }
     }
 
-    return jsonResult({ error: 'unknown_tool', message: `Unknown tool: ${name}` }, true)
+    return { status: 400, isError: true, payload: { error: 'unknown_tool', message: `Unknown tool: ${name}` } }
+  }
+
+  const handleToolCall = async (name: string, args: Record<string, unknown>): Promise<CallToolResult> => {
+    const out = await executeAction(name, args)
+    return jsonResult(out.payload, out.isError)
   }
 
   const http: HttpServer = createServer((req, res) => {
@@ -291,6 +349,72 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
         return
       }
       deps.onActivity?.()
+
+      if (pathname === '/api/agents') {
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { error: 'method_not_allowed' }, { Allow: 'GET' })
+          return
+        }
+        try {
+          const out = await executeAction('list_agents', {})
+          writeJson(res, out.status, out.payload)
+        } catch (error) {
+          writeJson(res, 500, { error: 'dispatch_failed', message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+
+      if (pathname === '/api/tasks') {
+        if (req.method !== 'POST') {
+          writeJson(res, 405, { error: 'method_not_allowed' }, { Allow: 'POST' })
+          return
+        }
+        const contentLength = Number(req.headers['content-length'] ?? 0)
+        if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BODY_BYTES) {
+          writeJson(res, 413, { error: 'payload_too_large' })
+          return
+        }
+        let body: Record<string, unknown>
+        try {
+          body = await readJsonBody(req, MAX_REQUEST_BODY_BYTES)
+        } catch (error) {
+          if (error instanceof PayloadTooLargeError) {
+            writeJson(res, 413, { error: 'payload_too_large' })
+          } else {
+            writeJson(res, 400, { error: 'invalid_json', message: 'Request body must be a JSON object.' })
+          }
+          return
+        }
+        try {
+          const out = await executeAction('delegate_task', body)
+          writeJson(res, out.status, out.payload)
+        } catch (error) {
+          writeJson(res, 500, { error: 'dispatch_failed', message: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+
+      if (pathname.startsWith('/api/tasks/')) {
+        if (req.method !== 'GET') {
+          writeJson(res, 405, { error: 'method_not_allowed' }, { Allow: 'GET' })
+          return
+        }
+        const rawTaskId = pathname.slice('/api/tasks/'.length)
+        if (rawTaskId.includes('/')) {
+          writeJson(res, 404, { error: 'not_found' })
+          return
+        }
+        let taskId: string
+        try {
+          taskId = decodeURIComponent(rawTaskId)
+        } catch {
+          writeJson(res, 400, { error: 'invalid_task_id', message: 'task_id must be valid URL encoding.' })
+          return
+        }
+        const out = await executeAction('get_task_result', { task_id: taskId })
+        writeJson(res, out.status, out.payload)
+        return
+      }
 
       if (pathname !== '/mcp') {
         writeJson(res, 404, { error: 'not_found' })

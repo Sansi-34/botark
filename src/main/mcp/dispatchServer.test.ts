@@ -405,4 +405,84 @@ describe('dispatch MCP HTTP server', () => {
     expect(confirmTask).not.toHaveBeenCalled()
     expect(runTask).not.toHaveBeenCalled()
   })
+
+  it('exposes REST endpoints (/api/agents, /api/tasks, /api/tasks/:id) sharing bearer auth and allowlist', async () => {
+    const token = generateDispatchToken()
+    const authHeaders = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    let finishSlow!: (value: string) => void
+    const runTask = vi.fn(async (_target: DispatchAgentTarget, task: string) => {
+      if (task === 'slow task') {
+        return await new Promise<string>((resolve) => { finishSlow = resolve })
+      }
+      return `done:${task}`
+    })
+
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [{ accountId: 'acc-1', agentId: 'agent-research' }],
+      listAgents: async () => [{ ...ALL_AGENTS[0]!, platform: 'grok' }],
+      runTask,
+      defaultWaitMs: 30
+    })
+
+    expect((await fetch(`${server.localUrl}/api/agents`)).status).toBe(401)
+    expect((await fetch(`${server.localUrl}/api/agents`, {
+      headers: { Authorization: `Bearer ${token}`, Origin: 'https://evil.example' }
+    })).status).toBe(403)
+    expect((await fetch(`${server.localUrl}/api/agents`, { method: 'POST', headers: authHeaders })).status).toBe(405)
+
+    const agentsRes = await fetch(`${server.localUrl}/api/agents`, { headers: { Authorization: `Bearer ${token}` } })
+    expect(agentsRes.status).toBe(200)
+    expect(await agentsRes.json()).toEqual({
+      agents: [{
+        id: 'acc-1:agent-research',
+        name: 'Research Bot',
+        description: 'Finds and summarizes sources',
+        platform: 'grok'
+      }]
+    })
+
+    const badJson = await fetch(`${server.localUrl}/api/tasks`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{bad'
+    })
+    expect(badJson.status).toBe(400)
+
+    const blocked = await fetch(`${server.localUrl}/api/tasks`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ agent_id: 'acc-1:agent-private', task: 'nope' })
+    })
+    expect(blocked.status).toBe(403)
+
+    const fast = await fetch(`${server.localUrl}/api/tasks`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ agent_id: 'acc-1:agent-research', task: 'ping' })
+    })
+    expect(fast.status).toBe(200)
+    expect(await fast.json()).toMatchObject({ status: 'completed', result: 'done:ping' })
+
+    const slow = await fetch(`${server.localUrl}/api/tasks`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ agent_id: 'acc-1:agent-research', task: 'slow task' })
+    })
+    expect(slow.status).toBe(202)
+    const slowBody = (await slow.json()) as { task_id: string; status: string }
+    expect(slowBody.status).toBe('running')
+
+    finishSlow('eventual reply')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const polled = await fetch(`${server.localUrl}/api/tasks/${encodeURIComponent(slowBody.task_id)}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+    expect(polled.status).toBe(200)
+    expect(await polled.json()).toEqual({ task_id: slowBody.task_id, status: 'completed', result: 'eventual reply' })
+
+    expect((await fetch(`${server.localUrl}/api/tasks/missing-id`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(404)
+    expect((await fetch(`${server.localUrl}/api/tasks/%E0%A4%A`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(400)
+    expect((await fetch(`${server.localUrl}/api/tasks/a/b`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(404)
+  })
 })

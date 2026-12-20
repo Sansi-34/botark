@@ -74,6 +74,13 @@ docker run --rm -v deploy_botark-data:/data -v "$(pwd)":/backup ubuntu:24.04 \
 # 常驻调度网关存活检查（启用 BOTARK_DISPATCH_AUTOSTART=1 后）
 curl -fsS http://127.0.0.1:18765/healthz
 
+# REST API 调用示例（与 /mcp 共用同一 Bearer Token 和白名单，适合 n8n / Dify / 脚本）
+curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18765/api/agents
+curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"agent_id":"<id>","task":"汇总当前状态"}' \
+  http://127.0.0.1:18765/api/tasks
+curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18765/api/tasks/<task_id>
+
 # 升级 BotArk 版本（修改 .env 中 BOTARK_VERSION 或 BOTARK_DEB_URL 后）
 docker compose build --no-cache
 docker compose up -d
