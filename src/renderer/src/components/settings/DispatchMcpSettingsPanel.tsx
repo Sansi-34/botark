@@ -41,6 +41,7 @@ export function DispatchMcpSettingsPanel() {
     try {
       const next = await bridge.request({ op: 'getState' })
       setState(next)
+      setError(next.runtime.error)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }

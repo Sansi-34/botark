@@ -343,6 +343,78 @@ describe('dispatch MCP IPC controller', () => {
     expect(authCheck.status).not.toBe(401)
   })
 
+  it('supersedes a running headless env token on explicit UI rotation without restarting the connector', async () => {
+    await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
+    const envToken = 'headless-env-token-abcdef123456'
+    const kill = vi.fn()
+    mocks.startTunnel.mockResolvedValueOnce({
+      publicUrl: 'https://headless-fixture.trycloudflare.com',
+      proc: { kill, once: vi.fn(), exitCode: null }
+    })
+
+    const started = await maybeStartDispatchConnectorFromEnv({
+      BOTARK_DISPATCH_AUTOSTART: '1',
+      BOTARK_DISPATCH_PERSISTENT: '1',
+      BOTARK_DISPATCH_TOKEN: envToken
+    })
+    expect(started?.runtime.running).toBe(true)
+    expect(started?.token).toBeUndefined()
+    expect(started?.config.hasToken).toBe(true)
+    expect((await ipc({ op: 'revealToken' })).token).toBeUndefined()
+    const mcpUrl = started!.runtime.mcpUrl!
+
+    const envAuthBefore = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${envToken}` },
+      body: '{}'
+    })
+    expect(envAuthBefore.status).not.toBe(401)
+
+    const rotated = await ipc({ op: 'rotateToken' })
+    expect(rotated.runtime.running).toBe(true)
+    expect(rotated.runtime.mcpUrl).toBe(mcpUrl)
+    expect(rotated.runtime.expiresAt).toBeUndefined()
+    expect(rotated.runtime.error).toBeUndefined()
+    expect(rotated.token).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(rotated.token).not.toBe(envToken)
+
+    const newTokenRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${rotated.token}` },
+      body: '{}'
+    })
+    expect(newTokenRes.status).not.toBe(401)
+
+    const oldEnvTokenRes = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${envToken}` },
+      body: '{}'
+    })
+    expect(oldEnvTokenRes.status).toBe(401)
+
+    expect((await ipc({ op: 'revealToken' })).token).toBe(rotated.token)
+    const state = await ipc({ op: 'getState' })
+    expect(state.runtime.running).toBe(true)
+    expect(state.config.hasToken).toBe(true)
+    expect((await ipc({ op: 'start' })).token).toBe(rotated.token)
+    expect(mocks.startTunnel).not.toHaveBeenCalled()
+
+    await ipc({ op: 'stop' })
+    const restarted = await maybeStartDispatchConnectorFromEnv({
+      BOTARK_DISPATCH_AUTOSTART: '1',
+      BOTARK_DISPATCH_TUNNEL: '1',
+      BOTARK_DISPATCH_TOKEN_SHA256: hashDispatchToken(envToken)
+    })
+    expect(restarted?.runtime.mcpUrl).toBe('https://headless-fixture.trycloudflare.com/mcp')
+    expect(mocks.startTunnel).toHaveBeenCalledTimes(1)
+
+    const tunnelRotated = await ipc({ op: 'rotateToken' })
+    expect(tunnelRotated.runtime.mcpUrl).toBe('https://headless-fixture.trycloudflare.com/mcp')
+    expect(tunnelRotated.token).toBeTruthy()
+    expect(mocks.startTunnel).toHaveBeenCalledTimes(1)
+    expect(kill).not.toHaveBeenCalled()
+  })
+
   it('awaits pending autostart cleanup when stopDispatchConnector is called with awaitPending', async () => {
     await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
     const kill = vi.fn()

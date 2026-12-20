@@ -122,13 +122,13 @@ interface ActiveConnector {
   idleTimeoutMs: number
   expiresAt?: number
   idleTimer: ReturnType<typeof setTimeout> | null
+  /** SHA-256 hash committed after a headless server starts cleanly (memory only); cleared by explicit UI token rotation. */
+  envTokenHash?: string
 }
 
 let cachedConfig: StoredDispatchMcpConfig | undefined
 /** Kept only in main-process memory for the current session so the user can copy it; never logged or written to disk. */
 let sessionToken: string | undefined
-/** Optional SHA-256 hash committed only after a headless server starts cleanly (kept in memory only). */
-let envTokenHash: string | undefined
 /** Last start/autostart failure surfaced in `stateView()` until a successful start or explicit stop. */
 let lastRuntimeError: string | undefined
 let active: ActiveConnector | undefined
@@ -183,12 +183,13 @@ function touchConnector(): void {
 
 function stateView(opts: { includeToken?: boolean; error?: string } = {}): DispatchMcpStateView {
   const cfg = config()
+  const envHash = active?.envTokenHash
   const error = opts.error ?? (!active ? lastRuntimeError : undefined)
   return {
     config: {
       allowedTargets: cfg.allowedTargets,
       confirmEachTask: cfg.confirmEachTask,
-      hasToken: Boolean(envTokenHash || cfg.tokenSha256),
+      hasToken: Boolean(envHash || cfg.tokenSha256),
       ...(cfg.tokenCreatedAtMs ? { tokenCreatedAtMs: cfg.tokenCreatedAtMs } : {})
     },
     runtime: {
@@ -197,7 +198,7 @@ function stateView(opts: { includeToken?: boolean; error?: string } = {}): Dispa
       ...(active?.expiresAt !== undefined ? { expiresAt: active.expiresAt } : {}),
       ...(error ? { error } : {})
     },
-    ...(opts.includeToken && sessionToken && !envTokenHash ? { token: sessionToken } : {})
+    ...(opts.includeToken && sessionToken && !envHash ? { token: sessionToken } : {})
   }
 }
 
@@ -300,8 +301,9 @@ async function startConnectorInternal(
   }
   if (active) {
     touchConnector()
-    if (!envTokenHash) ensureSessionToken()
-    return stateView({ includeToken: !envTokenHash })
+    const hasEnvToken = Boolean(active.envTokenHash)
+    if (!hasEnvToken) ensureSessionToken()
+    return stateView({ includeToken: !hasEnvToken })
   }
 
   if (useTunnel && !isHeadless) {
@@ -315,8 +317,8 @@ async function startConnectorInternal(
     }
   }
 
-  // Keep envTokenHash uncommitted until the listener (and optional tunnel) start cleanly.
-  const candidateEnvTokenHash = envCfg?.tokenSha256
+  // Commit the env token onto `active` only after the listener (and optional tunnel) start cleanly.
+  const candidateEnvTokenHash = isHeadless ? envCfg?.tokenSha256 : undefined
   if (isHeadless) {
     if (!candidateEnvTokenHash && !cfg.tokenSha256) {
       return failStart(
@@ -327,10 +329,12 @@ async function startConnectorInternal(
     ensureSessionToken()
   }
 
+  let connector: ActiveConnector | undefined
   let server: RunningDispatchServer
   try {
     server = await startDispatchMcpServer({
-      getTokenHash: () => candidateEnvTokenHash ?? config().tokenSha256,
+      getTokenHash: () =>
+        (connector && active === connector ? connector.envTokenHash : candidateEnvTokenHash) ?? config().tokenSha256,
       getAllowlist: () => config().allowedTargets,
       listAgents: listAllowedAgents,
       runTask: runDelegatedGrokTask,
@@ -366,23 +370,23 @@ async function startConnectorInternal(
     return stateView()
   }
 
-  envTokenHash = candidateEnvTokenHash
   lastRuntimeError = undefined
-  const connector: ActiveConnector = {
+  connector = {
     server,
     tunnel,
     mcpUrl,
     persistent,
     idleTimeoutMs: effectiveIdleTimeoutMs,
     ...(persistent ? {} : { expiresAt: Date.now() + effectiveIdleTimeoutMs }),
-    idleTimer: null
+    idleTimer: null,
+    ...(candidateEnvTokenHash ? { envTokenHash: candidateEnvTokenHash } : {})
   }
   active = connector
   tunnel?.once('exit', () => {
     if (active === connector) void stopDispatchConnector()
   })
   touchConnector()
-  return stateView({ includeToken: !envTokenHash })
+  return stateView({ includeToken: !connector.envTokenHash })
 }
 
 /**
@@ -428,7 +432,6 @@ export async function maybeStartDispatchConnectorFromEnv(
 export async function stopDispatchConnector(opts: { awaitPending?: boolean } = {}): Promise<void> {
   stopGeneration += 1
   lastRuntimeError = undefined
-  envTokenHash = undefined
   const inflightStart = pendingStart?.promise
   const connector = active
   active = undefined
@@ -473,13 +476,14 @@ export function registerDispatchMcpIpc(owner: () => BrowserWindow | null): void 
         return stateView()
       }
       case 'revealToken': {
-        if (envTokenHash) return stateView({ includeToken: false })
+        if (active?.envTokenHash) return stateView({ includeToken: false })
         const cfg = config()
         const matches = sessionToken && cfg.tokenSha256 && hashDispatchToken(sessionToken) === cfg.tokenSha256
         return stateView({ includeToken: Boolean(matches) })
       }
       case 'rotateToken': {
-        envTokenHash = undefined
+        // Explicit UI token rotation supersedes a running headless connector's env token in place.
+        if (active) active.envTokenHash = undefined
         const token = generateDispatchToken()
         persist({ ...config(), tokenSha256: hashDispatchToken(token), tokenCreatedAtMs: Date.now() })
         sessionToken = token
@@ -518,6 +522,5 @@ export function resetDispatchMcpForTests(): void {
   pendingStart = undefined
   cachedConfig = undefined
   sessionToken = undefined
-  envTokenHash = undefined
   lastRuntimeError = undefined
 }
