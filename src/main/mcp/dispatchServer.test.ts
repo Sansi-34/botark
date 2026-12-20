@@ -373,20 +373,47 @@ describe('dispatch MCP HTTP server', () => {
     expect(runTask).not.toHaveBeenCalled()
   })
 
-  it('serves unauthenticated GET/HEAD /healthz without triggering onActivity and supports fixed ports', async () => {
+  it('serves unauthenticated GET/HEAD /healthz without triggering onActivity, binds fixed ports, and rejects EADDRINUSE', async () => {
     const token = generateDispatchToken()
     const onActivity = vi.fn()
+    const probe = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [],
+      listAgents: async () => [],
+      runTask: async () => 'ok',
+      host: '0.0.0.0',
+      port: 0,
+      onActivity
+    })
+    const fixedPort = probe.port
+    expect(probe.localUrl).toBe(`http://127.0.0.1:${fixedPort}`)
+    try {
+      await expect(
+        startDispatchMcpServer({
+          getTokenHash: () => hashDispatchToken(token),
+          getAllowlist: () => [],
+          listAgents: async () => [],
+          runTask: async () => 'ok',
+          host: '0.0.0.0',
+          port: fixedPort
+        })
+      ).rejects.toMatchObject({ code: 'EADDRINUSE' })
+    } finally {
+      await probe.close()
+    }
+
     server = await startDispatchMcpServer({
       getTokenHash: () => hashDispatchToken(token),
       getAllowlist: () => [],
       listAgents: async () => [],
       runTask: async () => 'ok',
       host: '127.0.0.1',
-      port: 0,
+      port: fixedPort,
       onActivity
     })
+    expect(server.port).toBe(fixedPort)
+    expect(server.healthUrl).toBe(`http://127.0.0.1:${fixedPort}/healthz`)
 
-    expect(server.healthUrl).toBe(`${server.localUrl}/healthz`)
     const res = await fetch(server.healthUrl)
     expect(res.status).toBe(200)
     const body = (await res.json()) as Record<string, unknown>

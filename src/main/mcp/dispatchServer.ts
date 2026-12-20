@@ -390,7 +390,13 @@ export async function startDispatchMcpServer(deps: DispatchServerDeps): Promise<
     http.close()
     throw new Error('Dispatch MCP listener unavailable')
   }
-  const urlHost = host.includes(':') ? `[${host}]` : host
+  const urlHost = host === '0.0.0.0'
+    ? '127.0.0.1'
+    : host === '::' || host === '::0' || host === '[::]'
+      ? '[::1]'
+      : host.includes(':') && !host.startsWith('[')
+        ? `[${host}]`
+        : host
   const localUrl = `http://${urlHost}:${address.port}`
   return {
     localUrl,

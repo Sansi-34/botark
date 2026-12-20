@@ -281,7 +281,7 @@ app.on('before-quit', (event) => {
     stopSlack(),
     stopWorkspaces(),
     stopWorkspacePortals(),
-    stopDispatchConnector(),
+    stopDispatchConnector({ awaitPending: true }),
     stopMobileSyncServer(),
     closeAllLocalProxyBridges()
   ])
