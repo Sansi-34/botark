@@ -514,6 +514,8 @@ export function setDispatchIdleTimeoutMs(ms: number): void {
 }
 
 export function resetDispatchMcpForTests(): void {
+  stopGeneration += 1
+  pendingStart = undefined
   cachedConfig = undefined
   sessionToken = undefined
   envTokenHash = undefined

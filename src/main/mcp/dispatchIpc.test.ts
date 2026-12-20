@@ -1,3 +1,4 @@
+import { createServer } from 'node:http'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -263,13 +264,24 @@ describe('dispatch MCP IPC controller', () => {
   it('surfaces autostart failures in getState without leaking envTokenHash, and honors custom idle timeout', async () => {
     await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
 
-    const badBind = await maybeStartDispatchConnectorFromEnv({
-      BOTARK_DISPATCH_AUTOSTART: '1',
-      BOTARK_DISPATCH_HOST: 'invalid host name',
-      BOTARK_DISPATCH_TOKEN_SHA256: hashDispatchToken('uncommitted-token-value-123456')
-    })
+    // Use a real occupied loopback port instead of an unresolvable hostname (which stalls macOS DNS).
+    const blocker = createServer()
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve))
+    const addr = blocker.address()
+    if (!addr || typeof addr === 'string') throw new Error('blocker listener unavailable')
+    let badBind: DispatchMcpStateView | null
+    try {
+      badBind = await maybeStartDispatchConnectorFromEnv({
+        BOTARK_DISPATCH_AUTOSTART: '1',
+        BOTARK_DISPATCH_HOST: '127.0.0.1',
+        BOTARK_DISPATCH_PORT: String(addr.port),
+        BOTARK_DISPATCH_TOKEN_SHA256: hashDispatchToken('uncommitted-token-value-123456')
+      })
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()))
+    }
     expect(badBind?.runtime.running).toBe(false)
-    expect(badBind?.runtime.error).toBeTruthy()
+    expect(badBind?.runtime.error).toContain('EADDRINUSE')
     expect(badBind?.config.hasToken).toBe(false)
 
     const afterFail = await ipc({ op: 'getState' })
@@ -286,8 +298,9 @@ describe('dispatch MCP IPC controller', () => {
     })
     expect(customIdleStart?.runtime.running).toBe(true)
     expect(customIdleStart?.runtime.expiresAt).toBeDefined()
-    await new Promise((resolve) => setTimeout(resolve, 150))
-    expect((await ipc({ op: 'getState' })).runtime.running).toBe(false)
+    await vi.waitFor(async () => {
+      expect((await ipc({ op: 'getState' })).runtime.running).toBe(false)
+    }, { timeout: 2000 })
   })
 
   it('autostarts persistently from env without closing on idle and refuses to start without a token', async () => {
