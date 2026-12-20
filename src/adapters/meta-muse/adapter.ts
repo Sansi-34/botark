@@ -137,6 +137,7 @@ export class MuseAdapter implements PlatformAdapter {
   private readonly activeSends = new Map<string, PendingSend>()
   private readonly approvalPolling = new Map<string, ApprovalPollState>()
   private readonly lastApprovalEventAt = new Map<string, number>()
+  private readonly inFlightApprovalDecisions = new Map<string, Promise<void>>()
   private bridgeUnsub: Unsubscribe | null = null
 
   constructor() {
@@ -541,6 +542,9 @@ export class MuseAdapter implements PlatformAdapter {
   private clearApprovals(accountId: string): void {
     this.pendingApprovals.delete(accountId)
     this.approvalStates.delete(accountId)
+    for (const key of this.inFlightApprovalDecisions.keys()) {
+      if (key.startsWith(`${accountId}:`)) this.inFlightApprovalDecisions.delete(key)
+    }
   }
 
   private applyApprovals(
@@ -589,6 +593,22 @@ export class MuseAdapter implements PlatformAdapter {
   }
 
   async decideApproval(
+    accountId: string,
+    approvalId: string,
+    decision: ApprovalDecision | string,
+    opts?: { scope?: string; opensUrl?: string }
+  ): Promise<void> {
+    const key = `${accountId}:${approvalId}`
+    const existing = this.inFlightApprovalDecisions.get(key)
+    if (existing) return existing
+    const run = this.performDecideApproval(accountId, approvalId, decision, opts).finally(() => {
+      if (this.inFlightApprovalDecisions.get(key) === run) this.inFlightApprovalDecisions.delete(key)
+    })
+    this.inFlightApprovalDecisions.set(key, run)
+    return run
+  }
+
+  private async performDecideApproval(
     accountId: string,
     approvalId: string,
     decision: ApprovalDecision | string,

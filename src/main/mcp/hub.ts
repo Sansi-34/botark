@@ -1359,6 +1359,7 @@ export function registerWorkspaceIpc(owner: () => BrowserWindow | null) {
         scopes.delete(scopeId)
         return { stopped: binding ? disposeBinding(binding) : undefined }
       })
+      notifyWorkspaceRootChanged(scopeId)
       await cleanup.stopped
       return view(scopeId)
     }

@@ -27,6 +27,7 @@ import {
   type RoomReference
 } from './model'
 import { createShardedRoomStorage } from './roomStorage'
+import { COORDINATOR_ROOM_SUFFIX } from './roomTitle'
 import { requestedTool } from './toolRequests'
 
 export interface RoomTurnProgress {
@@ -251,7 +252,7 @@ export function setRoomAdministrator(botId: string, enabled: boolean) {
   if (!enabled || !owner || !supportsCollabRooms(owner.platformId)) return
   const members = [owner, ...bots.filter((b) => b !== owner && supportsCollabRooms(b.platformId))].map(initialMember)
   const room: CollabRoom = {
-    id: createId('room'), title: owner.name + ' · 管理员调度', coordinatorId: owner.id,
+    id: createId('room'), title: owner.name + COORDINATOR_ROOM_SUFFIX, coordinatorId: owner.id,
     members: reconcileRoomMemberList(members, bots, accounts).members,
     messages: [], brief: '', mode: 'auto', limit: 8, createdAt: Date.now()
   }

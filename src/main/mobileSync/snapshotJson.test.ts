@@ -116,6 +116,34 @@ describe('MobileSnapshotJsonEncoder', () => {
     expect(encoder.encodeSnapshotEvent(third)).toBe(JSON.stringify({ type: 'snapshot', snapshot: third }))
   })
 
+  it('encodes decisions-v1 snapshots byte-identically and caches decisions fragments across updates', () => {
+    const encoder = new MobileSnapshotJsonEncoder()
+    const decisions = [
+      {
+        id: 'hermes:acc_1:req_1',
+        source: 'hermes' as const,
+        accountId: 'acc_1',
+        platformId: 'hermes' as const,
+        approvalId: 'req_1',
+        title: 'Allow "npm test"?',
+        createdAt: 10,
+        status: 'pending' as const,
+        options: [{ id: 'allow_once', label: 'Allow once', style: 'primary' as const }]
+      }
+    ]
+    const withDecisions = makeSnapshot({ decisions })
+    expect(encoder.encodeSnapshotEvent(withDecisions, 3, ['room-create-v1', 'decisions-v1'])).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: withDecisions, snapshotRevision: 3, capabilities: ['room-create-v1', 'decisions-v1'] })
+    )
+
+    const noRooms = makeSnapshot({ rooms: undefined, decisions })
+    expect(encoder.encodeSnapshotEvent(noRooms)).toBe(JSON.stringify({ type: 'snapshot', snapshot: noRooms }))
+
+    const next = { ...withDecisions, updatedAtMs: withDecisions.updatedAtMs + 500 }
+    expect(next.decisions).toBe(decisions)
+    expect(encoder.encodeSnapshotEvent(next)).toBe(JSON.stringify({ type: 'snapshot', snapshot: next }))
+  })
+
   it('falls back to JSON.stringify when property order or shape is non-canonical', () => {
     const encoder = new MobileSnapshotJsonEncoder()
     const canonical = makeSnapshot()

@@ -1,9 +1,11 @@
 import type { AttachmentMeta, PlatformId } from '@adapters/types'
-import type { HermesApprovalView, MuseMediaPartView } from '@shared/ipc'
+import type { MuseMediaPartView } from '@shared/ipc'
 import type {
   MobilePlatformId,
   MobileSyncedAccount,
+  MobileSyncedApproval,
   MobileSyncedBot,
+  MobileSyncedDecision,
   MobileSyncedGroup,
   MobileSyncedMessage,
   MobileSyncedRoom,
@@ -263,7 +265,8 @@ interface CachedMobileRoom {
  */
 export function createMobileSnapshotBuilder(): (
   onMediaResolved?: () => void,
-  approvals?: Record<string, HermesApprovalView[]>
+  approvals?: Record<string, MobileSyncedApproval[]>,
+  decisions?: readonly MobileSyncedDecision[]
 ) => MobileWorkspaceSnapshot {
   let accountsRef: Record<string, BotAccount> | undefined
   let accountsOut: Record<string, MobileSyncedAccount> = {}
@@ -279,9 +282,13 @@ export function createMobileSnapshotBuilder(): (
   let collapsedRef: Record<string, boolean> | undefined
   let groupsOut: MobileSyncedGroup[] = []
 
-  let approvalsSource: Record<string, HermesApprovalView[]> | undefined
+  let approvalsSource: Record<string, MobileSyncedApproval[]> | undefined
   let approvalsAccountsRef: Record<string, BotAccount> | undefined
-  let approvalsOut: Record<string, HermesApprovalView[]> = {}
+  let approvalsOut: Record<string, MobileSyncedApproval[]> = {}
+
+  let decisionsSource: readonly MobileSyncedDecision[] | undefined
+  let decisionsAccountsRef: Record<string, MobileSyncedAccount> | undefined
+  let decisionsOut: MobileSyncedDecision[] = []
 
   let onlineBotsRef: readonly Bot[] | undefined
   let onlineAccountsRef: Record<string, BotAccount> | undefined
@@ -342,7 +349,8 @@ export function createMobileSnapshotBuilder(): (
 
   return function buildWorkspaceSnapshot(
     onMediaResolved?: () => void,
-    approvals: Record<string, HermesApprovalView[]> = {}
+    approvals: Record<string, MobileSyncedApproval[]> = {},
+    decisions?: readonly MobileSyncedDecision[]
   ): MobileWorkspaceSnapshot {
     const s = useBotStore.getState()
     const roomState = useRooms.getState()
@@ -462,6 +470,20 @@ export function createMobileSnapshotBuilder(): (
       approvalsOut = Object.fromEntries(
         Object.entries(approvals).filter(([accountId]) => Object.hasOwn(accountsOut, accountId))
       )
+    }
+
+    if (decisions !== undefined && (decisionsSource !== decisions || decisionsAccountsRef !== accountsOut)) {
+      decisionsSource = decisions
+      decisionsAccountsRef = accountsOut
+      const filtered = decisions.filter(
+        (decision) =>
+          decision.source === 'internal' ||
+          Object.hasOwn(accountsOut, decision.accountId) ||
+          (decision.botId !== undefined && botPlatformById.has(decision.botId))
+      )
+      const same =
+        filtered.length === decisionsOut.length && filtered.every((item, index) => item === decisionsOut[index])
+      if (!same) decisionsOut = filtered
     }
 
     if (onlineBotsRef !== s.bots || onlineAccountsRef !== s.accounts) {
@@ -679,7 +701,8 @@ export function createMobileSnapshotBuilder(): (
       accounts: accountsOut,
       messages: messagesOut,
       approvals: approvalsOut,
-      rooms: roomsOut
+      rooms: roomsOut,
+      ...(decisions !== undefined ? { decisions: decisionsOut } : {})
     }
   }
 }

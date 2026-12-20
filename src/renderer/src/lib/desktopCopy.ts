@@ -1,5 +1,6 @@
 import { usePrefsStore, type Locale } from '@/store/prefsStore'
 import { desktopNotices } from './desktopNotices'
+import { translate } from './i18n'
 import { JA } from '@shared/i18n.ja'
 import { ES } from '@shared/i18n.es'
 import { KO } from '@shared/i18n.ko'
@@ -98,4 +99,71 @@ export function desktopNotice(value: string | null | undefined): string | null |
     return template.replace('{0}', target)
   }
   return value
+}
+
+
+export type DecisionCopyKey =
+  | 'decisions.inboxTitle'
+  | 'decisions.emptyTitle'
+  | 'decisions.emptyDetail'
+  | 'decisions.badge.hermes'
+  | 'decisions.badge.museSentinel'
+  | 'decisions.badge.internal'
+  | 'decisions.option.allowOnce'
+  | 'decisions.option.allowSession'
+  | 'decisions.option.allowAlways'
+  | 'decisions.option.allowAlwaysSite'
+  | 'decisions.option.allowAlwaysUploads'
+  | 'decisions.option.allowAlwaysItem'
+  | 'decisions.option.allowAlwaysRecipient'
+  | 'decisions.option.allowAlwaysDestination'
+  | 'decisions.option.allowAlwaysConnector'
+  | 'decisions.option.allowAlwaysService {0}'
+  | 'decisions.option.deny'
+  | 'decisions.option.denyAlways'
+  | 'decisions.option.confirm'
+  | 'decisions.option.cancel'
+  | 'decisions.submitting'
+  | 'decisions.resolved {0}'
+  | 'decisions.alreadyResolved'
+  | 'decisions.expired'
+  | 'decisions.jump'
+  | 'decisions.museShareTitle {0}'
+  | 'decisions.pendingCount {0}'
+
+const DECISION_EN: Record<DecisionCopyKey, string> = {
+  'decisions.inboxTitle': 'Decision inbox',
+  'decisions.emptyTitle': "You're all caught up",
+  'decisions.emptyDetail': 'No bots are waiting on your decision.',
+  'decisions.badge.hermes': 'Hermes',
+  'decisions.badge.museSentinel': 'Muse Sentinel',
+  'decisions.badge.internal': 'BotArk',
+  'decisions.option.allowOnce': 'Allow once',
+  'decisions.option.allowSession': 'Allow for this task',
+  'decisions.option.allowAlways': 'Always allow',
+  'decisions.option.allowAlwaysSite': 'Always allow this site',
+  'decisions.option.allowAlwaysUploads': 'Always allow uploads to this site',
+  'decisions.option.allowAlwaysItem': 'Always allow for this item',
+  'decisions.option.allowAlwaysRecipient': 'Always allow this recipient',
+  'decisions.option.allowAlwaysDestination': 'Always allow this destination',
+  'decisions.option.allowAlwaysConnector': 'Always allow all connector actions',
+  'decisions.option.allowAlwaysService {0}': 'Always allow all {0} actions',
+  'decisions.option.deny': 'Deny',
+  'decisions.option.denyAlways': 'Always deny',
+  'decisions.option.confirm': 'Confirm',
+  'decisions.option.cancel': 'Cancel',
+  'decisions.submitting': 'Sending…',
+  'decisions.resolved {0}': 'Resolved · {0}',
+  'decisions.alreadyResolved': 'Already resolved',
+  'decisions.expired': 'Expired',
+  'decisions.jump': 'Open conversation',
+  'decisions.museShareTitle {0}': 'Allow Muse to share information with {0}?',
+  'decisions.pendingCount {0}': '{0} pending'
+}
+
+/** Localized Decision Inbox copy (`decisions.*` keys in en/zh/ja/es/ko dictionaries). */
+export function decisionCopy(key: DecisionCopyKey, values?: readonly (string | number)[]): string {
+  const translated = translate(usePrefsStore.getState().locale, key)
+  const template = translated === key ? DECISION_EN[key] : translated
+  return fillSlots(template, values)
 }

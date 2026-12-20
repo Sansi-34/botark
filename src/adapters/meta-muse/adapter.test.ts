@@ -143,6 +143,33 @@ describe('MuseAdapter approvals', () => {
     expect(mainEventListener).toBeTypeOf('function')
   })
 
+  it('coalesces concurrent decideApproval calls per accountId:approvalId so only one Sentinel decide RPC is sent', async () => {
+    const adapter = new MuseAdapter()
+    await adapter.ensureSession('acc_1')
+    rpcMock.mockResolvedValueOnce({
+      pending_approvals: [
+        { approval_id: 'appr_concurrent', status: 'pending', decision_options: ['allow_once', 'deny'] }
+      ]
+    })
+    await adapter.listApprovals('acc_1')
+    rpcMock.mockClear()
+
+    const decideResolvers: Array<(value: unknown) => void> = []
+    rpcMock.mockImplementation((req: { method: string }) => {
+      if (req.method === 'egress.approval.decide') {
+        return new Promise((resolve) => { decideResolvers.push(resolve) })
+      }
+      return Promise.resolve({ pending_approvals: [] })
+    })
+    const first = adapter.decideApproval('acc_1', 'appr_concurrent', 'allow_once')
+    const duplicate = adapter.decideApproval('acc_1', 'appr_concurrent', 'allow_once')
+    decideResolvers.forEach((resolve) => resolve({ ok: true }))
+    await Promise.all([first, duplicate])
+
+    const decideCalls = rpcMock.mock.calls.filter(([req]) => req.method === 'egress.approval.decide')
+    expect(decideCalls).toHaveLength(1)
+  })
+
   it('ignores superseded approval reads and never resurrects terminal approvals for that account', async () => {
     const adapter = new MuseAdapter()
     await adapter.ensureSession('acc_1')

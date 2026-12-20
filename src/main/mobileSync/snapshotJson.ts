@@ -14,7 +14,8 @@ const CANONICAL_SNAPSHOT_KEYS = [
   'accounts',
   'messages',
   'approvals',
-  'rooms'
+  'rooms',
+  'decisions'
 ] as const
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -39,6 +40,8 @@ export class MobileSnapshotJsonEncoder {
   private accountsJson = '{}'
   private approvalsRef: unknown
   private approvalsJson = '{}'
+  private decisionsRef: unknown
+  private decisionsJson = '[]'
   private readonly messageListJson = new WeakMap<MobileSyncedMessage[], string>()
   private readonly roomJson = new WeakMap<MobileSyncedRoom, string>()
 
@@ -54,15 +57,18 @@ export class MobileSnapshotJsonEncoder {
       !isPlainRecord(snapshot.accounts) ||
       !isPlainRecord(snapshot.messages) ||
       !isPlainRecord(snapshot.approvals) ||
-      (snapshot.rooms !== undefined && !Array.isArray(snapshot.rooms))
+      (snapshot.rooms !== undefined && !Array.isArray(snapshot.rooms)) ||
+      (snapshot.decisions !== undefined && !Array.isArray(snapshot.decisions))
     ) {
       return false
     }
     const keys = Object.keys(snapshot)
-    const expectedLength = snapshot.rooms === undefined ? CANONICAL_SNAPSHOT_KEYS.length - 1 : CANONICAL_SNAPSHOT_KEYS.length
-    if (keys.length !== expectedLength) return false
-    for (let i = 0; i < expectedLength; i++) {
-      if (keys[i] !== CANONICAL_SNAPSHOT_KEYS[i]) return false
+    const expectedKeys = CANONICAL_SNAPSHOT_KEYS.filter(
+      (key) => (key !== 'rooms' || snapshot.rooms !== undefined) && (key !== 'decisions' || snapshot.decisions !== undefined)
+    )
+    if (keys.length !== expectedKeys.length) return false
+    for (let i = 0; i < expectedKeys.length; i++) {
+      if (keys[i] !== expectedKeys[i]) return false
     }
     for (const list of Object.values(snapshot.messages)) {
       if (!Array.isArray(list)) return false
@@ -136,12 +142,21 @@ export class MobileSnapshotJsonEncoder {
       roomsPart = `,"rooms":[${roomParts.join(',')}]`
     }
 
+    let decisionsPart = ''
+    if (snapshot.decisions !== undefined) {
+      if (this.decisionsRef !== snapshot.decisions) {
+        this.decisionsRef = snapshot.decisions
+        this.decisionsJson = JSON.stringify(snapshot.decisions)
+      }
+      decisionsPart = `,"decisions":${this.decisionsJson}`
+    }
+
     const revisionPart = snapshotRevision !== undefined ? `,"snapshotRevision":${snapshotRevision}` : ''
     return (
       `{"type":"snapshot","snapshot":{"version":1,"updatedAtMs":${snapshot.updatedAtMs},` +
       `"hostName":${JSON.stringify(snapshot.hostName)},"selectedBotId":${this.selectedBotIdJson},` +
       `"groups":${this.groupsJson},"bots":${this.botsJson},"accounts":${this.accountsJson},` +
-      `"messages":{${messageParts.join(',')}},"approvals":${this.approvalsJson}${roomsPart}}${revisionPart}${capabilitySuffix}}`
+      `"messages":{${messageParts.join(',')}},"approvals":${this.approvalsJson}${roomsPart}${decisionsPart}}${revisionPart}${capabilitySuffix}}`
     )
   }
 }
