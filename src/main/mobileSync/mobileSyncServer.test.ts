@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   buildPairingUri,
   parsePairingUri,
+  sanitizeMobileSyncJson,
   type MobileRelayCommand,
   type MobileRoomCreateCommand,
   type MobileRoomCreateResult,
@@ -61,6 +62,29 @@ describe('mobileSyncCrypto & Pairing URI', () => {
       name: 'MacBook-Pro'
     })
     expect(parsePairingUri('https://evil.example/pair')).toBeNull()
+  })
+
+  it('sanitizes only unescaped lone-surrogate JSON escapes', () => {
+    const source = {
+      plain: 'hello',
+      lone: '\uD800x\uDC00',
+      upper: '\uDFFF',
+      pair: '\uD800\uDC00\uD83D\uDE00',
+      literal: '\\ud800',
+      literalWithLone: '\\\\\uD800'
+    }
+    const raw = JSON.stringify(source)
+    const sanitized = sanitizeMobileSyncJson(raw)
+    expect(sanitizeMobileSyncJson('{"plain":"hello"}')).toBe('{"plain":"hello"}')
+    expect(JSON.parse(sanitized)).toEqual({
+      plain: 'hello',
+      lone: '\uFFFDx\uFFFD',
+      upper: '\uFFFD',
+      pair: '\uD800\uDC00\uD83D\uDE00',
+      literal: '\\ud800',
+      literalWithLone: '\\\\\uFFFD'
+    })
+    expect(sanitized).not.toContain('\\uDFFF')
   })
 })
 
@@ -1139,6 +1163,203 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       expect(withoutRequestId.status).toBe(201)
       expect(calls[2]).toEqual({ memberIds: ['bot_1', 'bot_2'], deviceId: second.deviceId })
     } finally {
+      await server.stop()
+    }
+  })
+
+  it('fans out UTF-8 text frames across mixed-capability sockets while preserving Orca live-event filtering', async () => {
+    const server = new MobileSyncServer({ defaultPort: 0, hostName: 'Fanout-Mac' })
+    const sockets: WebSocket[] = []
+    try {
+      const device = await pairTestDevice(server)
+      const wsBase = `${device.base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${device.deviceToken}`
+      server.updateSnapshot({
+        version: 1,
+        updatedAtMs: 1,
+        hostName: 'Fanout-Mac',
+        selectedBotId: 'bot_1',
+        groups: [],
+        bots: [
+          { id: 'bot_1', platformId: 'hermes', name: 'Hermes 🤖', groupId: 'g1', activeAccountId: 'acc_1', lastActivityAt: 1 },
+          { id: 'bot_orca', platformId: 'orca', name: 'Orca', groupId: 'g1', activeAccountId: 'acc_orca', lastActivityAt: 1 }
+        ],
+        accounts: {
+          acc_1: { id: 'acc_1', platformId: 'hermes', displayName: 'Hermes', handle: '@h', status: 'busy' },
+          acc_orca: { id: 'acc_orca', platformId: 'orca', displayName: 'Orca', handle: '@o', status: 'online' }
+        },
+        messages: {
+          bot_1: [{ id: 'm1', botId: 'bot_1', accountId: 'acc_1', role: 'bot', text: 'Hello "世界"', createdAt: 1 }],
+          bot_orca: [{ id: 'm2', botId: 'bot_orca', accountId: 'acc_orca', role: 'bot', text: 'Secret orca', createdAt: 1 }]
+        },
+        approvals: {}
+      }, true, { epoch: 'ep1', revision: 1 })
+
+      const connect = async (caps: string) => {
+        const ws = new WebSocket(caps ? `${wsBase}&caps=${caps}` : wsBase)
+        sockets.push(ws)
+        const frames: Array<{ json: Record<string, unknown>; isBinary: boolean }> = []
+        ws.on('message', (raw, isBinary) => {
+          frames.push({ json: JSON.parse(String(raw)) as Record<string, unknown>, isBinary })
+        })
+        await once(ws, 'open')
+        await vi.waitFor(() => expect(frames.length).toBe(1))
+        return frames
+      }
+
+      const legacy = await connect('')
+      const patchOnly = await connect('snapshot-patch-v1')
+      const modern = await connect('snapshot-patch-v1,orca-platform-v1,room-create-v1,decisions-v1')
+
+      server.applySnapshotPatch({
+        epoch: 'ep1',
+        baseRevision: 1,
+        revision: 2,
+        updatedAtMs: 2,
+        messages: {
+          upsert: {
+            bot_1: [{ id: 'm1', botId: 'bot_1', accountId: 'acc_1', role: 'bot', text: 'Hello "世界" updated', createdAt: 2 }]
+          },
+          remove: []
+        }
+      })
+      server.broadcastLiveEvent({ type: 'message_delta', botId: 'bot_orca', accountId: 'acc_orca', messageId: 'm2', text: 'orca delta' })
+      server.broadcastLiveEvent({ type: 'message_delta', botId: 'bot_1', accountId: 'acc_1', messageId: 'm1', text: 'hermes delta' })
+
+      await vi.waitFor(() => {
+        expect(legacy.length).toBe(3)
+        expect(patchOnly.length).toBe(3)
+        expect(modern.length).toBe(4)
+      })
+      for (const frames of [legacy, patchOnly, modern]) {
+        for (const frame of frames) expect(frame.isBinary).toBe(false)
+      }
+      expect(legacy[1]?.json['type']).toBe('snapshot')
+      expect(JSON.stringify(legacy[1]?.json)).not.toContain('orca')
+      expect(patchOnly[1]?.json['type']).toBe('snapshot')
+      expect(patchOnly[1]?.json['snapshotRevision']).toBe(2)
+      expect(modern[1]?.json['type']).toBe('snapshot_patch')
+      expect(modern[2]?.json).toMatchObject({ type: 'message_delta', botId: 'bot_orca', text: 'orca delta' })
+      expect(modern[3]?.json).toMatchObject({ type: 'message_delta', botId: 'bot_1', text: 'hermes delta' })
+      expect(legacy[2]?.json).toMatchObject({ type: 'message_delta', botId: 'bot_1', text: 'hermes delta' })
+    } finally {
+      for (const ws of sockets) ws.terminate()
+      await server.stop()
+    }
+  })
+
+  it('replaces lone UTF-16 surrogates in WS and HTTP JSON without corrupting emoji pairs or literal escapes', async () => {
+    const server = new MobileSyncServer({ defaultPort: 0, hostName: 'Desk\uD800top' })
+    let socket: WebSocket | undefined
+    try {
+      const { base, deviceToken } = await pairTestDevice(server)
+      server.updateSnapshot({
+        version: 1,
+        updatedAtMs: 1,
+        hostName: 'Desk\uD800top',
+        selectedBotId: null,
+        groups: [],
+        bots: [],
+        accounts: {},
+        messages: {
+          bot_1: [{
+            id: 'm1',
+            botId: 'bot_1',
+            accountId: 'acc_1',
+            role: 'bot',
+            text: 'high\uD800 low\uDC00 pair\uD83D\uDE00 literal \\ud800 slash\\\uD800 end',
+            createdAt: 1
+          }]
+        },
+        approvals: {}
+      }, false)
+
+      const httpRaw = await fetch(`${base}/api/mobile/v1/snapshot?caps=decisions-v1`, {
+        headers: { Authorization: `Bearer ${deviceToken}` }
+      }).then((r) => r.text())
+      expect(httpRaw).not.toMatch(/(?<!\\)\\u[dD]800/)
+      const httpSnap = JSON.parse(httpRaw) as { snapshot: { hostName: string; messages: Record<string, Array<{ text: string }>> } }
+      expect(httpSnap.snapshot.hostName).toBe('Desk\uFFFDtop')
+      expect(httpSnap.snapshot.messages.bot_1?.[0]?.text).toBe(
+        'high\uFFFD low\uFFFD pair\uD83D\uDE00 literal \\ud800 slash\\\uFFFD end'
+      )
+
+      const frames: Array<{ raw: string; isBinary: boolean }> = []
+      socket = new WebSocket(`${base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${encodeURIComponent(deviceToken)}&caps=decisions-v1`)
+      socket.on('message', (data, isBinary) => frames.push({ raw: String(data), isBinary }))
+      await vi.waitFor(() => expect(frames.length).toBe(1))
+      server.broadcastLiveEvent({
+        type: 'message_delta',
+        botId: 'bot_1',
+        accountId: 'acc_1',
+        messageId: 'm2',
+        text: 'delta\uDFFF\uD83D\uDE00'
+      })
+      await vi.waitFor(() => expect(frames.length).toBe(2))
+
+      for (const frame of frames) {
+        expect(frame.isBinary).toBe(false)
+        expect(Buffer.from(frame.raw, 'utf8').toString('utf8')).toBe(frame.raw)
+      }
+      expect(JSON.parse(frames[0]!.raw)).toMatchObject({
+        type: 'snapshot',
+        snapshot: {
+          hostName: 'Desk\uFFFDtop',
+          messages: { bot_1: [{ text: 'high\uFFFD low\uFFFD pair\uD83D\uDE00 literal \\ud800 slash\\\uFFFD end' }] }
+        }
+      })
+      expect(JSON.parse(frames[1]!.raw)).toMatchObject({
+        type: 'message_delta',
+        text: 'delta\uFFFD\uD83D\uDE00'
+      })
+    } finally {
+      socket?.terminate()
+      await server.stop()
+    }
+  })
+
+  it('delivers initial snapshots larger than 1 MiB intact as UTF-8 text frames', async () => {
+    const server = new MobileSyncServer({ defaultPort: 0 })
+    let socket: WebSocket | undefined
+    try {
+      const { base, deviceToken } = await pairTestDevice(server)
+      const largeDataUrl = `data:image/png;base64,${'A'.repeat(1_400_000)}`
+      server.updateSnapshot({
+        version: 1,
+        updatedAtMs: 1,
+        hostName: 'Test',
+        selectedBotId: null,
+        groups: [],
+        bots: [],
+        accounts: {},
+        messages: {
+          bot_1: [{
+            id: 'm1',
+            botId: 'bot_1',
+            accountId: 'acc_1',
+            role: 'user',
+            text: 'photo',
+            createdAt: 1,
+            media: [{ kind: 'image', path: largeDataUrl, name: 'large.png', mimeType: 'image/png' }]
+          }]
+        },
+        approvals: {}
+      }, false)
+
+      const frames: Array<{ raw: Buffer; isBinary: boolean }> = []
+      socket = new WebSocket(`${base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${encodeURIComponent(deviceToken)}&caps=decisions-v1`)
+      socket.on('message', (data, isBinary) => frames.push({ raw: Buffer.from(data as Buffer), isBinary }))
+      await vi.waitFor(() => expect(frames.length).toBe(1))
+
+      expect(frames[0]!.isBinary).toBe(false)
+      expect(frames[0]!.raw.byteLength).toBeGreaterThan(1024 * 1024)
+      const decoded = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(frames[0]!.raw)) as {
+        type: string
+        snapshot: { messages: Record<string, Array<{ media?: Array<{ path: string }> }>> }
+      }
+      expect(decoded.type).toBe('snapshot')
+      expect(decoded.snapshot.messages.bot_1?.[0]?.media?.[0]?.path).toBe(largeDataUrl)
+    } finally {
+      socket?.terminate()
       await server.stop()
     }
   })

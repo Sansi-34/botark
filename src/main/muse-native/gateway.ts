@@ -21,8 +21,9 @@ import { NoisePayloadTooLargeError, NoiseTransport, type InboundFrame, type Serv
 const NOISE_URL = 'wss://hatch.metaaivm.com/v1/noise'
 const APP_ID = 'hatch-web'
 const HANDSHAKE_TIMEOUT_MS = 10_000
-const HEARTBEAT_INTERVAL_MS = 30_000
-const HEARTBEAT_TIMEOUT_MS = 10_000
+export const HEARTBEAT_INTERVAL_MS = 20_000
+/** Minimum silence (no pong or inbound frame) before closing with 4002. */
+export const HEARTBEAT_TIMEOUT_MS = 60_000
 
 export type GatewayPhase = 'idle' | 'credentials' | 'connecting' | 'handshake' | 'ready' | 'reconnecting' | 'error'
 
@@ -196,6 +197,24 @@ export function computeSessionPathFallback(currentBase: string): string | null {
   return null
 }
 
+/** Extract a concise human-readable message from a Muse error payload or response body. */
+export function museErrorDetail(raw: unknown): string {
+  if (!raw) return ''
+  if (typeof raw === 'string') return raw.trim().slice(0, 200)
+  if (typeof raw !== 'object' || Array.isArray(raw)) return ''
+  const o = raw as Record<string, unknown>
+  if (typeof o['message'] === 'string' && o['message'].trim()) return o['message'].trim().slice(0, 200)
+  if (typeof o['error'] === 'string' && o['error'].trim()) return o['error'].trim().slice(0, 200)
+  if (o['error'] && typeof o['error'] === 'object') return museErrorDetail(o['error'])
+  return JSON.stringify(o).slice(0, 200)
+}
+
+/** True when Muse rejected a session's origin or lifecycle (e.g. stale/foreign session_id). */
+export function isMuseSessionLifecycleError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  return /invalid session origin or lifecycle|session_(?:not_found|expired|invalid)|invalid[_ ]session/i.test(msg)
+}
+
 /** Noise handshake class. Personal VM = hatch_vm; Shared Agent remote = shared_agent. */
 export type MuseNoiseConnectionClass = 'hatch_vm' | 'shared_agent'
 
@@ -231,6 +250,8 @@ export class MuseNativeGateway extends EventEmitter {
   private bodyMethodOverrides = new Map<string, string>()
   private bodyParamsEnvelopeOverrides = new Set<string>()
   private heartbeat: ReturnType<typeof setInterval> | null = null
+  private heartbeatPing: Promise<unknown> | null = null
+  private lastHeartbeatResponseAt = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private attempt = 0
   private trusted = false
@@ -497,6 +518,7 @@ export class MuseNativeGateway extends EventEmitter {
       return
     }
     if (!frame) return
+    this.lastHeartbeatResponseAt = Date.now()
     if (process.env['BOTHUB_MUSE_NATIVE_TRACE'] === '1') {
       const size = frame.kind === 'response' ? frame.body.length : frame.kind === 'bodyChunk' ? frame.data.length : 0
       const end = frame.kind === 'reset' ? true : frame.endBody
@@ -516,15 +538,13 @@ export class MuseNativeGateway extends EventEmitter {
       st.status = frame.status
       st.responseHeaders = frame.headers
       if (st.subscription && (frame.status < 200 || frame.status >= 300)) {
-        const error = new MuseGatewayError(`HTTP ${frame.status}`, 'http', frame.status)
         if (frame.status === 401) {
-          this.finishStream(frame.streamId, error)
+          this.finishStream(frame.streamId, new MuseGatewayError(`HTTP ${frame.status}`, 'http', frame.status))
           this.refreshAuthentication()
-        } else if (frame.endBody) {
-          this.finishStream(frame.streamId, error)
-        } else {
-          this.cancelStream(frame.streamId, st, error)
+          return
         }
+        if (frame.body.length && st.chunks.length < 8) st.chunks.push(frame.body)
+        if (frame.endBody) this.finishStream(frame.streamId)
         return
       }
       if (frame.body.length) this.feed(frame.streamId, st, frame.body)
@@ -533,6 +553,11 @@ export class MuseNativeGateway extends EventEmitter {
     }
     if (st.status === undefined) {
       this.cancelStream(frame.streamId, st, new MuseGatewayError('response body arrived before headers', 'http'))
+      return
+    }
+    if (st.subscription && (st.status < 200 || st.status >= 300)) {
+      if (frame.data.length && st.chunks.length < 8) st.chunks.push(frame.data)
+      if (frame.endBody) this.finishStream(frame.streamId)
       return
     }
     if (frame.data.length) this.feed(frame.streamId, st, frame.data)
@@ -590,7 +615,16 @@ export class MuseNativeGateway extends EventEmitter {
     st.removeAbortListener?.()
     if (st.subscription) {
       if (!err && (st.status === undefined || st.status < 200 || st.status >= 300)) {
-        err = new MuseGatewayError(`HTTP ${st.status ?? 'status missing'}`, 'http', st.status)
+        let detail = ''
+        if (st.chunks.length) {
+          const rawBody = Buffer.concat(st.chunks).toString('utf8').trim()
+          try {
+            detail = museErrorDetail(JSON.parse(rawBody))
+          } catch {
+            detail = rawBody.slice(0, 200)
+          }
+        }
+        err = new MuseGatewayError(`HTTP ${st.status ?? 'status missing'}${detail ? ` ${detail}` : ''}`, 'http', st.status)
       }
       const tail = (st.lines.flush() + st.decoder.decode()).trim()
       if (tail && !err) this.dispatchLine(st, tail)
@@ -883,7 +917,8 @@ export class MuseNativeGateway extends EventEmitter {
         if (st.timer) clearTimeout(st.timer)
         st.timer = undefined
         if (value['ok'] === false || value['success'] === false) {
-          const err = new MuseGatewayError(`${method}: subscription rejected`, 'http', st.status)
+          const detail = museErrorDetail(value['error'] ?? value)
+          const err = new MuseGatewayError(`${method}: subscription rejected${detail ? `: ${detail}` : ''}`, 'http', st.status)
           this.cancelStream(id, st, err)
         } else {
           resolveAck(value)
@@ -930,17 +965,34 @@ export class MuseNativeGateway extends EventEmitter {
 
   private startHeartbeat(signal: AbortSignal): void {
     this.stopHeartbeat()
+    this.lastHeartbeatResponseAt = Date.now()
     this.heartbeat = setInterval(() => {
       if (signal.aborted || !this.isReady()) return
-      this.request('connection.ping', { presence: 'visible' }, HEARTBEAT_TIMEOUT_MS).catch((e) => {
-        if (!signal.aborted && e instanceof MuseGatewayError && e.code === 'timeout') this.hardClose(4002, 'heartbeat timeout')
-      })
+      const silentMs = Date.now() - this.lastHeartbeatResponseAt
+      if (silentMs >= HEARTBEAT_TIMEOUT_MS) {
+        this.hardClose(4002, 'heartbeat timeout')
+        return
+      }
+      if (this.heartbeatPing) return
+      const pingTimeoutMs = Math.min(HEARTBEAT_INTERVAL_MS, HEARTBEAT_TIMEOUT_MS - silentMs)
+      const ping = this.request('connection.ping', { presence: 'visible' }, pingTimeoutMs)
+        .catch((e) => {
+          if (!signal.aborted && e instanceof MuseGatewayError && e.code === 'timeout' &&
+              Date.now() - this.lastHeartbeatResponseAt >= HEARTBEAT_TIMEOUT_MS) {
+            this.hardClose(4002, 'heartbeat timeout')
+          }
+        })
+        .finally(() => {
+          if (this.heartbeatPing === ping) this.heartbeatPing = null
+        })
+      this.heartbeatPing = ping
     }, HEARTBEAT_INTERVAL_MS)
   }
 
   private stopHeartbeat(): void {
     if (this.heartbeat) clearInterval(this.heartbeat)
     this.heartbeat = null
+    this.heartbeatPing = null
   }
 
   private hardClose(code: number, reason: string): void {

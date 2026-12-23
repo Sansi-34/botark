@@ -8,7 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     DISPLAY=:99 \
-    BOTARK_VERSION=0.22.1 \
+    BOTARK_VERSION=0.25.0 \
     BOTARK_DATA_DIR=/data/botark \
     NOVNC_PORT=6080 \
     VNC_PORT=5900 \
@@ -82,6 +82,9 @@ RUN chmod +x /usr/local/bin/botark-entrypoint.sh
 
 VOLUME ["/data/botark"]
 EXPOSE 6080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD sh -c 'if [ "${BOTARK_DISPATCH_AUTOSTART:-0}" = "1" ]; then curl -fsS "http://127.0.0.1:${BOTARK_DISPATCH_PORT:-18765}/healthz" >/dev/null; else pgrep -f "[B]otArk|[b]otark" >/dev/null && pgrep -f "[X]vfb" >/dev/null; fi'
 
 USER botark
 WORKDIR /home/botark

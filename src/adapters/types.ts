@@ -22,7 +22,10 @@ export type PlatformId =
   | 'ds-bot'
   | 'gemini'
   | 'gemini-web'
+  | 'qwen'
+  | 'doubao'
   | 'orca'
+  | 'today'
 
 /** Connection state of a single platform account. */
 export type ConnectionStatus = 'online' | 'busy' | 'attention' | 'offline' | 'error'
@@ -82,7 +85,7 @@ export interface OutgoingMessage {
    * After this a failure must not be reported as "not sent": a blind retry
    * would post the message twice.
    */
-  onAccepted?: () => void
+  onAccepted?: (sessionId?: string) => void
   /** Optional abort signal (e.g. Collaboration Room Stop) to cancel waiting for the turn. */
   signal?: AbortSignal
 }
@@ -107,6 +110,11 @@ export interface IncomingMessage {
   createdAt: number
   /** Platform id of the message this replies to, when known. */
   replyTo?: string
+  /**
+   * True only when the adapter observed this message on an unsolicited proactive
+   * channel (not a BotArk send reply and not a native-web-UI 1-on-1 response).
+   */
+  spontaneous?: boolean
   widgets?: MuseOptionWidget[]
   tools?: MuseToolCall[]
   media?: MuseMediaPart[]

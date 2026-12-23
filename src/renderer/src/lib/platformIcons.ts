@@ -4,11 +4,14 @@ import museIcon from "@/assets/platforms/muse.svg"
 import harkIcon from "@/assets/platforms/hark.svg"
 import dotIcon from "@/assets/platforms/dot.svg"
 import geminiIcon from "@/assets/platforms/gemini.svg"
+import qwenIcon from "@/assets/platforms/qwen.svg"
+import doubaoIcon from "@/assets/platforms/doubao.svg"
 import hermesIcon from "@/assets/platforms/hermes.png"
 import antigravityIcon from "@/assets/platforms/antigravity.png"
 import cueIcon from "@/assets/platforms/cue.svg"
 import dsBotIcon from "@/assets/platforms/ds-bot.svg"
 import orcaIcon from "@/assets/platforms/orca.svg"
+import todayIcon from "@/assets/platforms/today.png"
 
 /**
  * Official brand marks, keyed by platform. Muse uses the white app icon from
@@ -24,12 +27,15 @@ const ICONS: Partial<Record<PlatformId, string>> = {
   hark: harkIcon,
   dot: dotIcon,
   gemini: geminiIcon,
+  qwen: qwenIcon,
+  doubao: doubaoIcon,
   "gemini-web": geminiIcon,
   hermes: hermesIcon,
   antigravity: antigravityIcon,
   cue: cueIcon,
   "ds-bot": dsBotIcon,
-  orca: orcaIcon
+  orca: orcaIcon,
+  today: todayIcon
 }
 
 export function platformIcon(id: PlatformId | undefined): string | undefined {

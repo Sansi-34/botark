@@ -4,7 +4,10 @@ import com.qybaihe.botark.model.BridgeConnectionState
 import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.CreateRoomApiResponse
 import com.qybaihe.botark.model.CreateRoomRequest
+import com.qybaihe.botark.model.DecideDecisionApiResponse
+import com.qybaihe.botark.model.DecisionRequestTracker
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.MOBILE_CAP_DECISIONS
 import com.qybaihe.botark.model.MOBILE_CAP_ROOM_CREATE
 import com.qybaihe.botark.model.MobileWsEnvelope
 import com.qybaihe.botark.model.PairApiResponse
@@ -13,7 +16,10 @@ import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.RoomCreateRequestTracker
 import com.qybaihe.botark.model.SyncedAccount
+import com.qybaihe.botark.model.SyncedApproval
 import com.qybaihe.botark.model.SyncedBot
+import com.qybaihe.botark.model.SyncedDecision
+import com.qybaihe.botark.model.SyncedDecisionOption
 import com.qybaihe.botark.model.SyncedMessage
 import com.qybaihe.botark.model.SyncedRoom
 import com.qybaihe.botark.model.SyncedRoomMember
@@ -153,7 +159,7 @@ class SyncProtocolTest {
                 "taskCounts": {"open": 1, "working": 1, "done": 1, "failed": 0, "total": 2},
                 "members": [
                   {"botId": "bot_grok", "name": "Grok 研究员", "platformId": "grok", "role": "coordinator", "state": "working"},
-                  {"botId": "bot_gem", "name": "Gemini 审阅", "platformId": "gemini", "role": "member", "state": "done"}
+                  {"botId": "bot_future", "name": "Future 成员", "platformId": "future-platform", "role": "member", "state": "done"}
                 ],
                 "messages": [{"id": "m1", "author": "User", "text": "@Grok 研究员 请审阅"}]
               }]
@@ -164,8 +170,41 @@ class SyncProtocolTest {
         assertEquals("发布评审", room.title)
         assertEquals(PlatformId.GROK, room.members[0].platform)
         assertNull(room.members[1].platform)
-        assertEquals("gemini", room.members[1].platformId)
+        assertEquals("future-platform", room.members[1].platformId)
         assertEquals(1, room.taskCounts.working)
+    }
+
+    @Test
+    fun decodesDesktopAndStandalonePlatformWireIds() {
+        val json = Json { ignoreUnknownKeys = true }
+        val snapshot = json.decodeFromString<WorkspaceSnapshot>(
+            """
+            {
+              "version": 1,
+              "bots": [
+                {"id": "b_ds", "platformId": "ds-bot", "name": "DSH", "activeAccountId": "a_ds"},
+                {"id": "b_today", "platformId": "today", "name": "Today", "activeAccountId": "a_today"},
+                {"id": "b_gem", "platformId": "gemini", "name": "Gemini", "activeAccountId": "a_gem"},
+                {"id": "b_gemw", "platformId": "gemini-web", "name": "Gemini Web", "activeAccountId": "a_gemw"}
+              ],
+              "accounts": {},
+              "messages": {},
+              "approvals": {}
+            }
+            """.trimIndent()
+        )
+        assertEquals(
+            listOf(PlatformId.DS_BOT, PlatformId.TODAY, PlatformId.GEMINI, PlatformId.GEMINI_WEB),
+            snapshot.bots.map { it.platformId }
+        )
+        assertEquals("", PlatformId.DS_BOT.defaultHomeUrl)
+        assertEquals("https://today.ai", PlatformId.TODAY.defaultHomeUrl)
+        assertEquals("https://gemini.google.com", PlatformId.GEMINI_WEB.defaultHomeUrl)
+        // These wire IDs come from desktop snapshots or standalone web login, not the add-bot picker.
+        assertEquals(
+            listOf(PlatformId.ANTIGRAVITY, PlatformId.META_MUSE, PlatformId.GROK, PlatformId.DOT, PlatformId.HARK, PlatformId.CUE, PlatformId.HERMES),
+            PlatformId.pickerOrder
+        )
     }
 
     @Test
@@ -266,15 +305,22 @@ class SyncProtocolTest {
 
     @Test
     fun roomEligibilityAndValidationFollowDesktopRules() {
+        // Mirrors desktop supportsCollabRooms: Orca and Today are 1-1 only.
         PlatformId.entries.forEach { platform ->
-            assertEquals(platform != PlatformId.ORCA, platform.supportsCollabRooms)
+            assertEquals(
+                platform != PlatformId.ORCA && platform != PlatformId.TODAY,
+                platform.supportsCollabRooms
+            )
         }
+        // Matches desktop MOBILE_ROOM_MAX_MEMBERS.
+        assertEquals(6, CreateRoomRequest.MAX_MEMBERS)
 
         val snapshot = WorkspaceSnapshot(
             bots = listOf(
                 SyncedBot("bot_grok", PlatformId.GROK, "Grok", activeAccountId = "acc_grok"),
                 SyncedBot("bot_muse", PlatformId.META_MUSE, "Muse", activeAccountId = "acc_muse"),
                 SyncedBot("bot_orca", PlatformId.ORCA, "Orcy", activeAccountId = "acc_orca"),
+                SyncedBot("bot_today", PlatformId.TODAY, "Today", activeAccountId = "acc_today"),
                 SyncedBot("bot_hark", PlatformId.HARK, "Hark Offline", activeAccountId = "acc_hark"),
                 SyncedBot("bot_and_local", PlatformId.GROK, "Local Web", activeAccountId = "acc_grok", standaloneUrl = "https://grok.com")
             ),
@@ -282,6 +328,7 @@ class SyncProtocolTest {
                 "acc_grok" to SyncedAccount("acc_grok", PlatformId.GROK, status = ConnectionStatus.ONLINE),
                 "acc_muse" to SyncedAccount("acc_muse", PlatformId.META_MUSE, status = ConnectionStatus.BUSY),
                 "acc_orca" to SyncedAccount("acc_orca", PlatformId.ORCA, status = ConnectionStatus.ONLINE),
+                "acc_today" to SyncedAccount("acc_today", PlatformId.TODAY, status = ConnectionStatus.ONLINE),
                 "acc_hark" to SyncedAccount("acc_hark", PlatformId.HARK, status = ConnectionStatus.OFFLINE)
             )
         )
@@ -306,6 +353,7 @@ class SyncProtocolTest {
 
         assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1"), 8))
         assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1", "b2", "b3", "b4", "b5", "b6", "b7"), 8))
+        assertNull(BotArkUiState.validateRoomCreation("", "", listOf("b1", "b2", "b3", "b4", "b5", "b6"), 8))
         assertNotNull(BotArkUiState.validateRoomCreation("", "", listOf("b1", "b1"), 8))
         assertNotNull(BotArkUiState.validateRoomCreation("a".repeat(121), "", listOf("b1", "b2"), 8))
         assertNotNull(BotArkUiState.validateRoomCreation("", "g".repeat(8001), listOf("b1", "b2"), 8))
@@ -357,4 +405,234 @@ class SyncProtocolTest {
             reopenedSheet.clientRequestId("评审", "开始", listOf("b1", "b2"), CreateRoomRequest.MODE_AUTO, 8)
         )
     }
+
+    @Test
+    fun decisionsCapabilityDecodesUnifiedDecisionsAndToleratesLegacySnapshots() {
+        val json = Json { ignoreUnknownKeys = true }
+        val legacyRaw = """
+            {"version":1,"updatedAtMs":1,"hostName":"Mac","approvals":{"acc_1":[{"id":"a1","title":"Allow?"}]}}
+        """.trimIndent()
+        val legacy = json.decodeFromString<WorkspaceSnapshot>(legacyRaw)
+        assertNull(legacy.decisions)
+        assertNull(legacy.approvals["acc_1"]?.first()?.decisionOptionDetails)
+
+        val decisionsRaw = """
+            {
+              "version": 1,
+              "updatedAtMs": 100,
+              "hostName": "Mac",
+              "approvals": {
+                "acc_m1": [{
+                  "id": "appr_1", "status": "pending", "title": "Share?",
+                  "hasExplicitTitle": true, "createdAt": 90,
+                  "decisionOptionDetails": [{"kind": "allow_always", "scope": "destination_domain"}]
+                }]
+              },
+              "decisions": [
+                {
+                  "id": "muse-sentinel:acc_m1:appr_1", "source": "muse-sentinel",
+                  "botId": "bot_m1", "accountId": "acc_m1", "platformId": "meta-muse",
+                  "title": "Share?", "createdAt": 90, "expiresAt": 9999999999999, "status": "pending",
+                  "options": [
+                    {"id": "allow_always:destination_domain", "label": "Always allow this site", "style": "primary", "decision": "allow_always", "scope": "destination_domain"},
+                    {"id": "deny", "label": "Deny", "style": "danger", "decision": "deny"}
+                  ]
+                },
+                {
+                  "id": "internal:future:1", "source": "internal", "accountId": "", "platformId": "future-platform",
+                  "title": "Confirm?", "createdAt": 10, "expiresAt": 1, "status": "pending", "options": []
+                }
+              ]
+            }
+        """.trimIndent()
+        val decoded = json.decodeFromString<WorkspaceSnapshot>(decisionsRaw)
+        assertEquals(2, decoded.decisions?.size)
+        val first = decoded.decisions!!.first()
+        assertTrue(first.isPending(nowMs = 100.0))
+        assertEquals(PlatformId.META_MUSE, first.platform)
+        assertEquals("Muse Sentinel", first.sourceBadge)
+        assertEquals("destination_domain", first.options[0].scope)
+        val second = decoded.decisions!!.last()
+        assertNull(second.platform)
+        assertFalse(second.isPending(nowMs = 100.0))
+        assertEquals("destination_domain", decoded.approvals["acc_m1"]?.first()?.decisionOptionDetails?.first()?.scope)
+
+        val ws = json.decodeFromString<MobileWsEnvelope>(
+            """{"type":"decisions","decisions":[{"id":"hermes:acc_h:1","source":"hermes","accountId":"acc_h","platformId":"hermes","title":"Run?","createdAt":1,"status":"pending"}]}"""
+        )
+        assertEquals("hermes:acc_h:1", ws.decisions?.first()?.id)
+    }
+
+    @Test
+    fun decisionRequestTrackerReusesIdAcrossRetriesAndGatesUiStateByCapability() {
+        val tracker = DecisionRequestTracker()
+        val first = tracker.clientRequestId("d1", "allow_once")
+        assertTrue(first.startsWith("and_decide_"))
+        assertEquals(first, tracker.clientRequestId("d1", "allow_once"))
+        assertNotEquals(first, tracker.clientRequestId("d1", "deny"))
+        assertNotEquals(first, tracker.clientRequestId("d2", "allow_once"))
+        tracker.clear("d1")
+        assertNotEquals(first, tracker.clientRequestId("d1", "allow_once"))
+
+        val expired = jsonError("decision_expired")
+        assertEquals("decision_expired", expired.code)
+        assertFalse(expired.ok)
+
+        val now = System.currentTimeMillis().toDouble()
+        val snap = WorkspaceSnapshot(
+            approvals = mapOf("acc_h" to listOf(SyncedApproval(id = "a1", title = "Legacy approval"))),
+            decisions = listOf(
+                SyncedDecision(
+                    id = "hermes:acc_h:a1", source = "hermes", accountId = "acc_h", platformId = "hermes",
+                    title = "Run?", createdAt = now - 1000, status = "pending",
+                    options = listOf(SyncedDecisionOption(id = "allow_once", label = "Allow once", style = "primary"))
+                ),
+                SyncedDecision(
+                    id = "hermes:acc_h:old", source = "hermes", accountId = "acc_h", platformId = "hermes",
+                    title = "Old", createdAt = now - 2000, expiresAt = now - 10, status = "pending"
+                )
+            )
+        )
+        val legacyDesktopState = BotArkUiState(
+            snapshot = snap,
+            connectionState = BridgeConnectionState.Connected("Mac", "127.0.0.1"),
+            desktopCapabilities = setOf(MOBILE_CAP_ROOM_CREATE)
+        )
+        assertFalse(legacyDesktopState.supportsDecisionInbox)
+        assertEquals(1, legacyDesktopState.inboxBadgeCount)
+
+        val decisionsState = legacyDesktopState.copy(
+            desktopCapabilities = setOf(MOBILE_CAP_ROOM_CREATE, MOBILE_CAP_DECISIONS)
+        )
+        assertTrue(decisionsState.supportsDecisionInbox)
+        assertEquals(listOf("hermes:acc_h:a1"), decisionsState.pendingDecisions.map { it.id })
+        assertEquals(1, decisionsState.inboxBadgeCount)
+    }
+
+    @Test
+    fun standalonePendingApprovalsExcludeDesktopDecisionsWhenDirectCredentialsSynced() {
+        val snapshot = WorkspaceSnapshot(
+            approvals = mapOf(
+                "acc_desktop_hermes" to listOf(SyncedApproval(id = "req_shared", status = "pending", title = "Shared desktop approval")),
+                "acc_and_hermes_local" to listOf(SyncedApproval(id = "req_local", status = "pending", title = "Phone-local approval"))
+            ),
+            decisions = listOf(
+                SyncedDecision(
+                    id = "hermes:acc_desktop_hermes:req_shared", source = "hermes",
+                    accountId = "acc_desktop_hermes", platformId = "hermes", approvalId = "req_shared",
+                    title = "Shared desktop approval", createdAt = 1.0, status = "pending",
+                    options = listOf(SyncedDecisionOption(id = "allow_once", label = "Allow once"))
+                )
+            )
+        )
+        val state = BotArkUiState(
+            snapshot = snapshot,
+            directHermesCredentials = listOf(
+                DirectHermesCredential(accountId = "acc_desktop_hermes", baseUrl = "http://127.0.0.1:8642"),
+                DirectHermesCredential(accountId = "acc_and_hermes_local", baseUrl = "http://127.0.0.1:8643")
+            ),
+            connectionState = BridgeConnectionState.Connected("Mac", "127.0.0.1"),
+            desktopCapabilities = setOf(MOBILE_CAP_DECISIONS)
+        )
+        assertEquals(listOf("hermes:acc_desktop_hermes:req_shared"), state.pendingDecisions.map { it.id })
+        assertEquals(listOf("acc_and_hermes_local::req_local"), state.standalonePendingApprovals.map { it.id })
+        assertEquals(2, state.inboxBadgeCount)
+    }
+
+    @Test
+    fun dsBotSecretDecisionDecodesMetadataAndEncodesWriteOnlySecret() {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
+        val raw = """
+            {
+              "id": "ds-bot-secret:acc-1:req-1",
+              "source": "ds-bot-secret",
+              "accountId": "acc-1",
+              "platformId": "ds-bot",
+              "approvalId": "req-1",
+              "title": "Chief needs NAS_PASSWORD",
+              "createdAt": 1000.0,
+              "status": "pending",
+              "options": [
+                {"id": "fill", "label": "Save", "style": "primary"},
+                {"id": "cancel", "label": "Cancel", "style": "danger"}
+              ],
+              "secretInput": {
+                "requestId": "req-1",
+                "name": "NAS_PASSWORD",
+                "kind": "fill",
+                "delivery": "vault",
+                "botName": "Chief",
+                "purpose": "Unlock NAS",
+                "minLength": 4,
+                "allowsScope": true
+              }
+            }
+        """.trimIndent()
+        val decoded = json.decodeFromString<SyncedDecision>(raw)
+        assertEquals(PlatformId.DS_BOT, decoded.platform)
+        assertEquals("DS Bot", decoded.sourceBadge)
+        assertEquals("NAS_PASSWORD", decoded.secretInput?.name)
+        assertEquals(true, decoded.secretInput?.allowsScope)
+
+        val legacy = json.decodeFromString<SyncedDecision>(
+            """{"id":"d1","source":"hermes","accountId":"a","platformId":"hermes","title":"t","options":[]}"""
+        )
+        assertNull(legacy.secretInput)
+
+        val encoded = json.encodeToString(
+            com.qybaihe.botark.model.DecideDecisionRequest.serializer(),
+            com.qybaihe.botark.model.DecideDecisionRequest(
+                optionId = "fill",
+                clientRequestId = "and_req_1",
+                secretValue = "WriteOnlyCanary!123",
+                secretScope = "bot"
+            )
+        )
+        val roundTrip = json.decodeFromString(com.qybaihe.botark.model.DecideDecisionRequest.serializer(), encoded)
+        assertEquals("fill", roundTrip.optionId)
+        assertEquals("bot", roundTrip.secretScope)
+        assertEquals("WriteOnlyCanary!123", roundTrip.secretValue)
+        // Snapshots carry metadata only; no secret value ever enters WorkspaceSnapshot.
+        val snapshot = WorkspaceSnapshot(decisions = listOf(decoded))
+        assertFalse(json.encodeToString(WorkspaceSnapshot.serializer(), snapshot).contains("WriteOnlyCanary"))
+        assertTrue(com.qybaihe.botark.service.DesktopBridgeClient.CAPS_QUERY.contains("secret-input-v1"))
+    }
+
+    @Test
+    fun secretInputUiRequiresDesktopEchoedCapabilityAndDecodesReadOnly() {
+        val json = Json { ignoreUnknownKeys = true }
+        val decision = json.decodeFromString<SyncedDecision>(
+            """
+            {
+              "id":"ds-bot-secret:acc_ds:r1","source":"ds-bot-secret","accountId":"acc_ds","platformId":"ds-bot",
+              "title":"Chief needs KEY","options":[{"id":"fill","label":"Save"},{"id":"cancel","label":"Cancel"}],
+              "secretInput":{"requestId":"r1","name":"KEY","kind":"fill","delivery":"vault","botName":"Chief","minLength":4,"allowsScope":true,"readOnly":true}
+            }
+            """.trimIndent()
+        )
+        assertEquals(true, decision.secretInput?.readOnly)
+
+        val connected = BridgeConnectionState.Connected("Mac", "127.0.0.1")
+        val withoutEcho = BotArkUiState(
+            snapshot = WorkspaceSnapshot(decisions = listOf(decision)),
+            connectionState = connected,
+            desktopCapabilities = setOf(MOBILE_CAP_DECISIONS)
+        )
+        assertFalse(withoutEcho.supportsSecretInput)
+
+        val withEcho = withoutEcho.copy(
+            desktopCapabilities = setOf(MOBILE_CAP_DECISIONS, com.qybaihe.botark.model.MOBILE_CAP_SECRET_INPUT)
+        )
+        assertTrue(withEcho.supportsSecretInput)
+        assertFalse(withEcho.copy(connectionState = BridgeConnectionState.Offline("Mac")).supportsSecretInput)
+
+        val lockedMeta = decision.secretInput!!.copy(locked = true, readOnly = false)
+        assertTrue(lockedMeta.canCancel)
+        assertFalse(lockedMeta.canFillOrAllow)
+        val readOnlyMeta = decision.secretInput!!.copy(locked = false, readOnly = true)
+        assertFalse(readOnlyMeta.canCancel)
+    }
+
+    private fun jsonError(code: String): DecideDecisionApiResponse =
+        Json { ignoreUnknownKeys = true }.decodeFromString("""{"ok":false,"code":"$code","message":"err"}""")
 }

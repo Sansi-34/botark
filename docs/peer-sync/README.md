@@ -1,6 +1,6 @@
 # PeerSync: BotArk-to-BotArk messaging
 
-**Status:** design draft (PR 1). No runtime code.
+**Status:** PR 4 adds an optional self-hosted opaque micro-relay. Direct LAN / Tailscale remains primary.
 **Upstream:** [qybaihe/botark#175](https://github.com/qybaihe/botark/issues/175). P0 clarifications below are decided. P1 items are gates on later PRs.
 
 Two BotArk profiles pair and exchange human DMs. Later, each owner can dispatch **their own** local bots into a shared room. Platform logins never leave the machine that holds them.
@@ -106,7 +106,7 @@ Not a `CollabRoom`. Do not call `addMemberToRoom`, `submitBrief`, or `memberRepl
 { "roomId": "…", "botRef": "…", "scopes": ["room.reply"], "exp": 0 }
 ```
 
-`room.reply` only. `exp` ≤ 30 days. Recall lists that `certId` on the next roster. The run uses `freshRoomSession` (`src/renderer/src/rooms/model.ts`), not the sidebar `activeSessionId`. Default summon is the owner. A remote message does not start a run. Hop count, replies per hour, and a byte budget apply. One revoke drops the peer; one recall drops that bot.
+`room.reply` only. `exp` ≤ 30 days. Recall lists that `certId` on the next roster. Dispatch calls `createIsolatedModel` in `src/main/peersync/isolated-adapters.ts`. Only an adapter that can guarantee one history-free, tool-free, file-free completion is eligible. Today that is the Gemini API Key, Qwen DashScope API Key and Doubao (Volcengine Ark) API Key paths (`isolatedRun`). Every other adapter is rejected with a reason and never falls back onto a stateful session. Default summon is the owner. A remote message does not start a run. Hop count, replies per hour, and a byte budget apply. One revoke drops the peer; one recall drops that bot.
 
 **UI.** `Sidebar.tsx`: Workspace, pinned rooms, `BotList`, `RoomList`, footer → Settings `mobile-sync`. Add Peers between `BotList` and `RoomList`. Add settings tab `peer-sync` beside `mobile-sync` (`botStore.ts`, `SettingsView.tsx`). QR via the existing `qrcode` package (`MobileSyncSettingsPanel`). Do not reuse `selectedBotId` (`App.tsx` routes that to `RoomView` or `ChatArea`). `PeerSyncBridge` on `BotHubBridge` and `src/preload/index.ts`. New files: `src/main/peerSync/peerSyncIpc.ts`, `src/renderer/src/services/peerSyncBridge.ts`, `PeerList.tsx`, `PeerPairingDialog.tsx`, `PeerDmView.tsx`. Room controls sit beside `RoomInspectorPanel`, not on `useRoomDropTarget`.
 
@@ -117,12 +117,36 @@ Not a `CollabRoom`. Do not call `addMemberToRoom`, `submitBrief`, or `memberRepl
 3. **Replay and tombstones.** Seen envelope ids survive reconnect. A local revocation tombstone rejects that static key even if the peer never sends `pair.revoke`. Inbound `pair.revoke` does not wipe local history.
 4. **SAS and transport.** The 6-digit SAS (`hkdfSync` over the handshake hash) is a human check **on top of** the full QR key. It is not a standalone authenticator for a short code. DMs stay blocked until both owners Accept. Enforce the socket limits in §3. PR 4 adds per-recipient relay rate caps. The relay has no accounts and no vault; it forwards an opaque frame and forgets it.
 
+## 6. Optional self-hosted micro-relay (PR 4)
+
+The relay is opt-in and off by default. BotArk never ships a hosted relay URL. A desktop that has a relay configured still dials LAN / Tailscale first and falls back to the relay only when that direct socket is unreachable.
+
+The relay process (`src/main/peersync/relay/`, `npm run peer-sync-relay`) has no user database, no credentials, and no disk writes. It keeps only the currently connected mailboxes in memory. After a frame is forwarded it is gone.
+
+Registration is a challenge-response. The relay issues a 32-byte nonce. The peer signs `(domain, peerId, challengeNonce, iat)` with its existing Ed25519 key, domain `botark/peer-sync/relay-register/v1`. `peerId` must equal the fingerprint of the presented static and signing keys. A wrong signature, a replayed challenge, a mismatched `peerId`, or an expired timestamp closes the socket. That stops an attacker from squatting another peer's mailbox without giving the relay an account or a vault.
+
+After registration the relay accepts binary routing frames and forwards the opaque payload. Desktop A and Desktop B still run `Noise_IKpsk2_25519_AESGCM_SHA256` (pairing) or `Noise_IK` (reconnect) end-to-end through that payload. The relay cannot read plaintext, forge a Noise frame, or bypass `signPub` / handshake-hash binding, static-key pinning, replay tombstones, author signatures, or `BotCert` checks. Tampering with a forwarded byte fails AEAD on the recipient.
+
+DoS bounds, all enforced before unbounded buffering:
+
+- `maxPayload` is set on the WebSocket server at construction, aligned with `PEER_SYNC_MAX_PAYLOAD` plus the 44-byte routing header.
+- Per-recipient rolling frame and byte caps.
+- Per-sender and per-IP connection and frame caps.
+- A slow consumer whose `bufferedAmount` exceeds the cap is closed.
+- Registration has a handshake timeout; an idle registered socket is closed.
+
+`ws://` is accepted only for loopback, RFC1918 LAN, and Tailscale `100.64.0.0/10`. Remote hosts must use `wss://`. Embedded credentials, query strings, fragments, and oversized URLs are rejected. Relay settings persist in `userData/peer-sync/relay.json` with `writeJsonAtomic(..., 0o600)`. IPC handlers use the same desktop main-frame check as the rest of PeerSync.
+
+Invite tokens stay byte-compatible with PR 2b / 3a / 3b: the invite URI does not grow a new field. After a handshake that negotiates `relay.v1`, a peer may send an encrypted `relay.hint` with its relay URL. Peers that do not advertise `relay.v1` never see that frame.
+
+Self-hosting notes are in [`relay.md`](relay.md).
+
 **Tests.** 2a-i: Muse XX bytes unchanged. 2a-ii: domain-separated keys, `peerId` formula, vault fail-closed, invite strike only after a decrypted bad token. 2b: IKpsk2 both ways, token absent from the HTTP upgrade, pinned static key on reconnect, persisted `id`s, `maxPayload` before buffering. 3a: `prevHash`, no history before `joinedEpoch`, author signature required on `directTo`, equivocation. 3b: runner never calls `submitBrief`; line-leading `[TOOL]` / `[HANDOFF]` / `[FINAL]` stay quoted.
 
 ## Questions still open
 
 Decided above: IKpsk2 (not plaintext token, not XX), domain-separated keys, `signPub` bound to `handshakeHash`, fail-closed vault, injected static key, `destroy()` plus re-handshake, 2a-i / 2a-ii, strike rule, `hello` intersection, no `zod`, both-accept before DM, tombstones, author signatures.
 
-1. **First dispatch target.** Which adapter should PR 3b call first — one whose account-wide memory can be turned off?
+1. **First dispatch target.** Gemini API Key with `isolatedRun` is the first eligible adapter. Other adapters stay excluded until they can prove the same zero-leak isolated call.
 2. **Port.** Which listen port, other than mobile sync’s `19472`?
 3. **Roster cap.** Is 16 participants, including bots, right for PR 3a?

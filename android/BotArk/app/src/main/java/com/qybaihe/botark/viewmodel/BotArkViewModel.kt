@@ -1,12 +1,16 @@
 package com.qybaihe.botark.viewmodel
 
+import com.qybaihe.botark.tr
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.qybaihe.botark.model.BridgeConnectionState
 import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.CreateRoomRequest
+import com.qybaihe.botark.model.DecisionCardFeedback
+import com.qybaihe.botark.model.DecisionRequestTracker
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.MOBILE_CAP_DECISIONS
 import com.qybaihe.botark.model.MOBILE_CAP_ROOM_CREATE
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
@@ -18,6 +22,8 @@ import com.qybaihe.botark.model.PendingApprovalItem
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedAccount
 import com.qybaihe.botark.model.SyncedBot
+import com.qybaihe.botark.model.SyncedDecision
+import com.qybaihe.botark.model.SyncedDecisionOption
 import com.qybaihe.botark.model.SyncedGroup
 import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
@@ -26,6 +32,7 @@ import com.qybaihe.botark.model.WorkspaceSnapshot
 import com.qybaihe.botark.service.DesktopBridgeClient
 import com.qybaihe.botark.service.DesktopBridgeException
 import com.qybaihe.botark.service.DirectHermesClient
+import com.qybaihe.botark.service.ReconnectBackoffPolicy
 import com.qybaihe.botark.service.SecureVault
 import com.qybaihe.botark.service.SyncCrypto
 import kotlinx.coroutines.CancellationException
@@ -50,7 +57,11 @@ data class BotArkUiState(
     val typingByBotId: Map<String, Boolean> = emptyMap(),
     val pairingBusy: Boolean = false,
     val creatingRoom: Boolean = false,
-    val lastError: String? = null
+    val decidingDecisionIds: Set<String> = emptySet(),
+    val decidingOptionByDecisionId: Map<String, String> = emptyMap(),
+    val decisionFeedback: Map<String, DecisionCardFeedback> = emptyMap(),
+    val lastError: String? = null,
+    val lastDisconnectDiagnostic: String? = null
 ) {
     val pendingApprovals: List<PendingApprovalItem>
         get() {
@@ -67,6 +78,44 @@ data class BotArkUiState(
             return out
         }
 
+    val supportsDecisionInbox: Boolean
+        get() = connectionState.isDesktopReachable && desktopCapabilities.contains(MOBILE_CAP_DECISIONS)
+
+    /** True only when the paired desktop echoed `secret-input-v1`. */
+    val supportsSecretInput: Boolean
+        get() = connectionState.isDesktopReachable && desktopCapabilities.contains(com.qybaihe.botark.model.MOBILE_CAP_SECRET_INPUT)
+
+    val pendingDecisions: List<SyncedDecision>
+        get() = snapshot.decisions.orEmpty()
+            .filter { it.isPending() }
+            .sortedWith(compareBy<SyncedDecision> { it.createdAt }.thenBy { it.id })
+
+    val standalonePendingApprovals: List<PendingApprovalItem>
+        get() {
+            val desktopDecisionKeys = snapshot.decisions.orEmpty()
+                .mapNotNull { decision ->
+                    decision.approvalId?.takeIf { it.isNotEmpty() }?.let { "${decision.accountId}:$it" }
+                }
+                .toSet()
+            return pendingApprovals.filter { item ->
+                "${item.accountId}:${item.approval.id}" !in desktopDecisionKeys &&
+                    (item.accountId.startsWith("acc_and_") ||
+                        directHermesCredentials.any { cred -> cred.accountId == item.accountId })
+            }
+        }
+
+    val inboxBadgeCount: Int
+        get() = if (supportsDecisionInbox) pendingDecisions.size + standalonePendingApprovals.size else pendingApprovals.size
+
+    fun botName(forDecision: SyncedDecision): String {
+        forDecision.botId?.let { botId ->
+            snapshot.bots.firstOrNull { it.id == botId }?.let { return it.name }
+        }
+        snapshot.bots.firstOrNull { it.activeAccountId == forDecision.accountId }?.let { return it.name }
+        snapshot.accounts[forDecision.accountId]?.displayName?.takeIf { it.isNotBlank() }?.let { return it }
+        return forDecision.platform?.displayName ?: forDecision.sourceBadge
+    }
+
     val hasStandaloneBots: Boolean
         get() = directHermesCredentials.isNotEmpty() || snapshot.bots.any { it.isStandaloneWeb }
 
@@ -81,7 +130,7 @@ data class BotArkUiState(
         if (forBot.isStandaloneWeb) return ConnectionStatus.ONLINE
         val acc = snapshot.accounts[forBot.activeAccountId]
         if (acc != null) {
-            if (!connectionState.isBridgeConnected && forBot.platformId == PlatformId.HERMES && directCredential(forBot) != null) {
+            if (!connectionState.isDesktopReachable && forBot.platformId == PlatformId.HERMES && directCredential(forBot) != null) {
                 return ConnectionStatus.ONLINE
             }
             return acc.status
@@ -91,20 +140,21 @@ data class BotArkUiState(
 
     fun canSend(toBot: SyncedBot): Boolean {
         if (toBot.isStandaloneWeb) return true
-        if (connectionState.isBridgeConnected) return true
+        if (connectionState.isDesktopReachable) return true
         return directCredential(toBot) != null
     }
 
     fun shortTransportLabel(forBot: SyncedBot): String {
-        if (forBot.isStandaloneWeb) return "独立直连"
-        val cs = connectionState
-        if (cs is BridgeConnectionState.Connected) return "${cs.hostName} · 桥接"
-        if (directCredential(forBot) != null) return "Hermes 直连"
-        return "离线"
+        if (forBot.isStandaloneWeb) return tr("独立直连")
+        return when (val cs = connectionState) {
+            is BridgeConnectionState.Connected -> tr("${cs.hostName} · 桥接")
+            is BridgeConnectionState.Syncing -> tr("${cs.hostName} · 同步中")
+            else -> if (directCredential(forBot) != null) tr("Hermes 直连") else tr("离线")
+        }
     }
 
     val canCreateRooms: Boolean
-        get() = connectionState.isBridgeConnected && desktopCapabilities.contains(MOBILE_CAP_ROOM_CREATE)
+        get() = connectionState.isDesktopReachable && desktopCapabilities.contains(MOBILE_CAP_ROOM_CREATE)
 
     val eligibleRoomBots: List<SyncedBot>
         get() = snapshot.bots.filter { bot ->
@@ -124,19 +174,19 @@ data class BotArkUiState(
         ): String? {
             val cleaned = memberIds.map { it.trim() }
             if (cleaned.any { it.isEmpty() } || cleaned.toSet().size != cleaned.size) {
-                return "每位成员只能选择一次"
+                return tr("每位成员只能选择一次")
             }
             if (cleaned.size !in CreateRoomRequest.MIN_MEMBERS..CreateRoomRequest.MAX_MEMBERS) {
-                return "请选择 ${CreateRoomRequest.MIN_MEMBERS}–${CreateRoomRequest.MAX_MEMBERS} 位成员"
+                return tr("请选择 ${CreateRoomRequest.MIN_MEMBERS}–${CreateRoomRequest.MAX_MEMBERS} 位成员")
             }
             if (title.trim().length > CreateRoomRequest.TITLE_MAX_CHARS) {
-                return "群聊名称最多 ${CreateRoomRequest.TITLE_MAX_CHARS} 个字符"
+                return tr("群聊名称最多 ${CreateRoomRequest.TITLE_MAX_CHARS} 个字符")
             }
             if (goal.trim().length > CreateRoomRequest.GOAL_MAX_CHARS) {
-                return "任务目标最多 ${CreateRoomRequest.GOAL_MAX_CHARS} 个字符"
+                return tr("任务目标最多 ${CreateRoomRequest.GOAL_MAX_CHARS} 个字符")
             }
             if (turnLimit !in CreateRoomRequest.MIN_TURN_LIMIT..CreateRoomRequest.MAX_TURN_LIMIT) {
-                return "轮数上限须为 ${CreateRoomRequest.MIN_TURN_LIMIT}–${CreateRoomRequest.MAX_TURN_LIMIT} 轮"
+                return tr("轮数上限须为 ${CreateRoomRequest.MIN_TURN_LIMIT}–${CreateRoomRequest.MAX_TURN_LIMIT} 轮")
             }
             return null
         }
@@ -155,9 +205,14 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     val commandErrors = commandErrorChannel.receiveAsFlow()
 
     private var reconnectJob: Job? = null
-    private var reconnectAttempt: Int = 0
+    private var stabilityJob: Job? = null
+    private var socketGeneration: Long = 0
+    private val backoff = ReconnectBackoffPolicy()
     private val directJobs = mutableMapOf<String, Job>()
     private val pendingDesktopApprovals = mutableSetOf<Pair<String, String>>()
+    private val pendingDecisionIds = mutableSetOf<String>()
+    private val decisionRequestTracker = DecisionRequestTracker()
+    private val feedbackJobs = mutableMapOf<String, Job>()
 
     init {
         val desktop = vault.loadPairedDesktop()
@@ -181,13 +236,14 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     fun pair(rawUri: String, onSuccess: () -> Unit = {}) {
         val payload = PairingPayload.parse(rawUri)
         if (payload == null) {
-            _uiState.update { it.copy(lastError = "二维码格式无效，请扫描电脑端 BotArk 配对码") }
+            _uiState.update { it.copy(lastError = tr("二维码格式无效，请扫描电脑端 BotArk 配对码")) }
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(pairingBusy = true, lastError = null) }
             try {
                 val (info, initialSnapshot, directCreds) = bridge.pair(payload)
+                backoff.reset()
                 vault.savePairedDesktop(info)
                 val mergedCreds = mergeDirectCreds(directCreds)
                 val mergedSnap = mergeWithLocalStandalone(_uiState.value.snapshot, initialSnapshot)
@@ -197,47 +253,58 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                         pairedDesktop = info,
                         directHermesCredentials = mergedCreds,
                         snapshot = mergedSnap,
-                        connectionState = BridgeConnectionState.Connected(info.hostName, info.activeHost),
+                        connectionState = BridgeConnectionState.Syncing(info.hostName, info.activeHost),
                         desktopCapabilities = info.serverCapabilities.orEmpty().toSet(),
                         pairingBusy = false,
-                        lastError = null
+                        lastError = null,
+                        lastDisconnectDiagnostic = null
                     )
                 }
                 openLiveSocket(info)
                 onSuccess()
             } catch (e: Exception) {
-                _uiState.update { it.copy(pairingBusy = false, lastError = e.message ?: "配对失败") }
+                _uiState.update { it.copy(pairingBusy = false, lastError = e.message ?: tr("配对失败")) }
             }
         }
     }
 
     fun reconnectDesktop() {
+        reconnectJob?.cancel()
+        reconnectJob = null
         val desktop = _uiState.value.pairedDesktop ?: run {
             _uiState.update { it.copy(connectionState = BridgeConnectionState.Unpaired) }
             return
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(connectionState = BridgeConnectionState.Connecting, lastError = null) }
+            _uiState.update {
+                it.copy(
+                    connectionState = if (it.connectionState.isDesktopReachable) it.connectionState else BridgeConnectionState.Connecting,
+                    lastError = null
+                )
+            }
             val candidates = buildList {
                 add(desktop.activeHost)
                 desktop.candidateHosts.forEach { if (it !in this) add(it) }
             }
             val best = bridge.probeBestHost(candidates, desktop.port)
+            if (_uiState.value.pairedDesktop?.deviceId != desktop.deviceId) return@launch
             if (best != null) {
                 val updated = desktop.copy(activeHost = best)
                 vault.savePairedDesktop(updated)
                 try {
                     val fetched = bridge.fetchSnapshotState(updated)
+                    if (_uiState.value.pairedDesktop?.deviceId != desktop.deviceId) return@launch
                     val withCaps = updated.copy(serverCapabilities = fetched.capabilities)
                     vault.savePairedDesktop(withCaps)
                     val fresh = mergeWithLocalStandalone(_uiState.value.snapshot, fetched.snapshot)
                     vault.saveSnapshotCache(fresh)
-                    reconnectAttempt = 0
+                    // HTTP proves reachability only; Connected waits for the WS handshake
+                    // and backoff.attempt resets only after a stable WS session.
                     _uiState.update {
                         it.copy(
                             pairedDesktop = withCaps,
                             snapshot = fresh,
-                            connectionState = BridgeConnectionState.Connected(withCaps.hostName, best),
+                            connectionState = BridgeConnectionState.Syncing(withCaps.hostName, best),
                             desktopCapabilities = fetched.capabilities.toSet()
                         )
                     }
@@ -250,25 +317,39 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                             connectionState = BridgeConnectionState.Offline(updated.hostName)
                         )
                     }
-                    return@launch
+                    if (e.unauthorized) return@launch
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     _uiState.update { it.copy(lastError = e.message) }
                 }
             }
             _uiState.update { it.copy(connectionState = BridgeConnectionState.Offline(desktop.hostName)) }
+            scheduleReconnect()
         }
     }
 
     fun unpairDesktop() {
         reconnectJob?.cancel()
         reconnectJob = null
+        stabilityJob?.cancel()
+        stabilityJob = null
+        socketGeneration++
+        backoff.reset()
         bridge.disconnectWebSocket()
         vault.clearPairedDesktop()
+        pendingDecisionIds.clear()
+        feedbackJobs.values.forEach { it.cancel() }
+        feedbackJobs.clear()
         _uiState.update {
             it.copy(
                 pairedDesktop = null,
                 connectionState = BridgeConnectionState.Unpaired,
-                desktopCapabilities = emptySet()
+                desktopCapabilities = emptySet(),
+                decidingDecisionIds = emptySet(),
+                decidingOptionByDecisionId = emptyMap(),
+                decisionFeedback = emptyMap(),
+                lastDisconnectDiagnostic = null
             )
         }
     }
@@ -283,7 +364,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     fun importOfflineBundle(fileBytes: ByteArray, transferKey: String): Result<Int> {
         return runCatching {
             val outer = json.decodeFromString<OfflineSyncOuterBundle>(fileBytes.toString(Charsets.UTF_8))
-            require(outer.format == "botark-sync-v1") { "不支持的同步包格式：${outer.format}" }
+            require(outer.format == "botark-sync-v1") { tr("不支持的同步包格式：${outer.format}") }
             val plain = SyncCrypto.decryptAesGcmCombined(outer.payload, transferKey).toString(Charsets.UTF_8)
             val inner = json.decodeFromString<OfflineSyncInnerPayload>(plain)
             val merged = mergeDirectCreds(inner.directCredentials.orEmpty())
@@ -326,7 +407,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
 
         _uiState.update { state ->
             val snap = state.snapshot
-            val groups = if (snap.groups.isNotEmpty()) snap.groups else listOf(SyncedGroup("grp_standalone", "个人智能体"))
+            val groups = if (snap.groups.isNotEmpty()) snap.groups else listOf(SyncedGroup("grp_standalone", tr("个人智能体")))
             val groupId = groups.first().id
             val newAccounts = snap.accounts.toMutableMap().apply {
                 put(accountId, SyncedAccount(accountId, PlatformId.HERMES, displayName, normalized, ConnectionStatus.ONLINE))
@@ -380,7 +461,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
 
         _uiState.update { state ->
             val snap = state.snapshot
-            val groups = if (snap.groups.isNotEmpty()) snap.groups else listOf(SyncedGroup("grp_standalone", "个人智能体"))
+            val groups = if (snap.groups.isNotEmpty()) snap.groups else listOf(SyncedGroup("grp_standalone", tr("个人智能体")))
             val groupId = groups.first().id
             val resolvedBot = newBot.copy(groupId = groupId)
             val newAccounts = snap.accounts.toMutableMap().apply {
@@ -450,7 +531,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         )
         val state = _uiState.value
         val desktop = state.pairedDesktop
-        if (desktop != null && state.connectionState.isBridgeConnected) {
+        if (desktop != null && state.connectionState.isDesktopReachable) {
             appendOrUpdateMessage(bot.id, userMsg.copy(isLocalRelayMessage = true))
             viewModelScope.launch {
                 try {
@@ -460,7 +541,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                     throw e
                 } catch (e: Exception) {
                     updateLocalRelayMessage(bot.id, clientMsgId) {
-                        it.copy(delivery = "failed", error = e.message ?: "发送失败")
+                        it.copy(delivery = "failed", error = e.message ?: tr("发送失败"))
                     }
                 }
             }
@@ -469,7 +550,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         appendOrUpdateMessage(bot.id, userMsg)
 
         if (attachments.isNotEmpty() && trimmed.isEmpty()) {
-            markDelivery(bot.id, clientMsgId, "failed", "发送图片或视频需要连接电脑端")
+            markDelivery(bot.id, clientMsgId, "failed", tr("发送图片或视频需要连接电脑端"))
             return
         }
 
@@ -531,14 +612,14 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        markDelivery(bot.id, clientMsgId, "failed", "电脑端未连接")
+        markDelivery(bot.id, clientMsgId, "failed", tr("电脑端未连接"))
     }
 
     fun stopGeneration(bot: SyncedBot) {
         directJobs.remove(bot.id)?.cancel()
         val desktop = _uiState.value.pairedDesktop
-        if (desktop != null && _uiState.value.connectionState.isBridgeConnected) {
-            launchDesktopCommand("停止生成失败") {
+        if (desktop != null && _uiState.value.connectionState.isDesktopReachable) {
+            launchDesktopCommand(tr("停止生成失败")) {
                 bridge.stopGeneration(desktop, bot.id)
                 setTyping(bot.id, false)
             }
@@ -549,8 +630,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
 
     fun startNewSession(bot: SyncedBot) {
         val desktop = _uiState.value.pairedDesktop
-        if (desktop != null && _uiState.value.connectionState.isBridgeConnected) {
-            launchDesktopCommand("新建会话失败") { bridge.startNewSession(desktop, bot.id) }
+        if (desktop != null && _uiState.value.connectionState.isDesktopReachable) {
+            launchDesktopCommand(tr("新建会话失败")) { bridge.startNewSession(desktop, bot.id) }
         } else {
             _uiState.update { st ->
                 val bots = st.snapshot.bots.map {
@@ -569,8 +650,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         if (trimmed.isEmpty()) return
         val state = _uiState.value
         val desktop = state.pairedDesktop
-        if (desktop == null || !state.connectionState.isBridgeConnected) {
-            viewModelScope.launch { commandErrorChannel.send("请连接电脑端 BotArk 后在协作群中发消息") }
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            viewModelScope.launch { commandErrorChannel.send(tr("请连接电脑端 BotArk 后在协作群中发消息")) }
             return
         }
         val clientMsgId = "and_room_${UUID.randomUUID()}"
@@ -591,7 +672,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 throw e
             } catch (e: Exception) {
                 updateLocalRelayRoomMessage(roomId, clientMsgId) {
-                    it.copy(delivery = "failed", error = e.message ?: "发送失败")
+                    it.copy(delivery = "failed", error = e.message ?: tr("发送失败"))
                 }
             }
         }
@@ -599,8 +680,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stopRoom(roomId: String) {
         val desktop = _uiState.value.pairedDesktop
-        if (desktop != null && _uiState.value.connectionState.isBridgeConnected) {
-            launchDesktopCommand("停止协作失败") { bridge.stopRoom(desktop, roomId) }
+        if (desktop != null && _uiState.value.connectionState.isDesktopReachable) {
+            launchDesktopCommand(tr("停止协作失败")) { bridge.stopRoom(desktop, roomId) }
         }
     }
 
@@ -622,7 +703,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         val desktop = state.pairedDesktop
         if (!state.canCreateRooms || desktop == null) {
-            onError("当前电脑端暂不支持新建协作群，请更新 BotArk 电脑端并重新连接")
+            onError(tr("当前电脑端暂不支持新建协作群，请更新 BotArk 电脑端并重新连接"))
             return
         }
         if (state.creatingRoom) return
@@ -641,7 +722,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 val roomId = response.roomId
                 if (roomId.isNullOrBlank()) {
                     _uiState.update { it.copy(creatingRoom = false) }
-                    onError("电脑端返回数据无效：缺少协作群 ID")
+                    onError(tr("电脑端返回数据无效：缺少协作群 ID"))
                     return@launch
                 }
                 _uiState.update { current ->
@@ -666,7 +747,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(creatingRoom = false) }
-                onError(e.message ?: "创建协作群失败")
+                onError(e.message ?: tr("创建协作群失败"))
             }
         }
     }
@@ -701,8 +782,8 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
     fun decideApproval(item: PendingApprovalItem, decision: String) {
         val state = _uiState.value
         val desktop = state.pairedDesktop
-        if (desktop != null && state.connectionState.isBridgeConnected) {
-            launchDesktopCommand("审批提交失败") {
+        if (desktop != null && state.connectionState.isDesktopReachable) {
+            launchDesktopCommand(tr("审批提交失败")) {
                 val key = item.accountId to item.approval.id
                 if (!pendingDesktopApprovals.add(key)) return@launchDesktopCommand
                 try {
@@ -729,6 +810,99 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun decideDecision(
+        decision: SyncedDecision,
+        option: SyncedDecisionOption,
+        secretValue: String? = null,
+        secretScope: String? = null
+    ) {
+        // Double-tap guard: ignore taps while this decision is already in flight.
+        if (!pendingDecisionIds.add(decision.id)) return
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isDesktopReachable) {
+            pendingDecisionIds.remove(decision.id)
+            _uiState.update {
+                it.copy(
+                    decisionFeedback = it.decisionFeedback + (decision.id to DecisionCardFeedback.Failed(tr("请连接电脑端 BotArk 后处理决策")))
+                )
+            }
+            return
+        }
+        _uiState.update { st ->
+            val clearedFeedback = if (st.decisionFeedback[decision.id] is DecisionCardFeedback.Failed) {
+                st.decisionFeedback - decision.id
+            } else {
+                st.decisionFeedback
+            }
+            st.copy(
+                decidingDecisionIds = st.decidingDecisionIds + decision.id,
+                decidingOptionByDecisionId = st.decidingOptionByDecisionId + (decision.id to option.id),
+                decisionFeedback = clearedFeedback
+            )
+        }
+        val requestId = decisionRequestTracker.clientRequestId(decision.id, option.id)
+        viewModelScope.launch {
+            try {
+                bridge.decideDecision(desktop, decision.id, option.id, requestId, secretValue, secretScope)
+                decisionRequestTracker.clear(decision.id)
+                removeDecisionOptimistically(decision.id)
+                setTemporaryDecisionFeedback(decision.id, DecisionCardFeedback.Resolved(option.displayLabel))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (secretValue != null) {
+                    decisionRequestTracker.clear(decision.id)
+                }
+                val message = e.message ?: tr("决策提交失败")
+                val lowered = message.lowercase()
+                when {
+                    lowered.contains("expired") || lowered.contains("过期") -> {
+                        removeDecisionOptimistically(decision.id)
+                        setTemporaryDecisionFeedback(decision.id, DecisionCardFeedback.Expired)
+                    }
+                    lowered.contains("already") || lowered.contains("no longer pending") || lowered.contains("已被处理") -> {
+                        removeDecisionOptimistically(decision.id)
+                        setTemporaryDecisionFeedback(decision.id, DecisionCardFeedback.AlreadyResolved)
+                    }
+                    else -> {
+                        _uiState.update {
+                            it.copy(decisionFeedback = it.decisionFeedback + (decision.id to DecisionCardFeedback.Failed(message)))
+                        }
+                    }
+                }
+                commandErrorChannel.send(message)
+            } finally {
+                pendingDecisionIds.remove(decision.id)
+                _uiState.update {
+                    it.copy(
+                        decidingDecisionIds = it.decidingDecisionIds - decision.id,
+                        decidingOptionByDecisionId = it.decidingOptionByDecisionId - decision.id
+                    )
+                }
+            }
+        }
+    }
+
+    private fun removeDecisionOptimistically(decisionId: String) {
+        _uiState.update { st ->
+            val next = st.snapshot.decisions?.filterNot { it.id == decisionId }
+            val updated = st.copy(snapshot = st.snapshot.copy(decisions = next))
+            vault.saveSnapshotCache(updated.snapshot)
+            updated
+        }
+    }
+
+    private fun setTemporaryDecisionFeedback(decisionId: String, feedback: DecisionCardFeedback) {
+        feedbackJobs.remove(decisionId)?.cancel()
+        _uiState.update { it.copy(decisionFeedback = it.decisionFeedback + (decisionId to feedback)) }
+        feedbackJobs[decisionId] = viewModelScope.launch {
+            delay(2_500L)
+            feedbackJobs.remove(decisionId)
+            _uiState.update { it.copy(decisionFeedback = it.decisionFeedback - decisionId) }
+        }
+    }
+
     private fun launchDesktopCommand(failure: String, action: suspend () -> Unit) {
         viewModelScope.launch {
             try {
@@ -745,21 +919,69 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun openLiveSocket(desktop: PairedDesktopInfo) {
         reconnectJob?.cancel()
+        reconnectJob = null
+        stabilityJob?.cancel()
+        stabilityJob = null
+        socketGeneration++
+        val generation = socketGeneration
+        backoff.markDisconnected()
+        // OkHttp invokes WebSocketListener on a reader thread; hop to viewModelScope
+        // so _uiState and backoff are only mutated on the main thread.
         bridge.connectWebSocket(
             desktop = desktop,
-            onEvent = { env -> handleWsEnvelope(env) },
-            onDisconnect = {
-                val current = _uiState.value.pairedDesktop ?: return@connectWebSocket
-                _uiState.update { it.copy(connectionState = BridgeConnectionState.Offline(current.hostName)) }
-                reconnectJob?.cancel()
-                reconnectAttempt = (reconnectAttempt + 1).coerceAtMost(4)
-                val delayMs = (3_000L shl (reconnectAttempt - 1).coerceAtLeast(0)).coerceAtMost(24_000L)
-                reconnectJob = viewModelScope.launch {
-                    delay(delayMs)
-                    if (_uiState.value.pairedDesktop != null) reconnectDesktop()
+            onOpen = {
+                viewModelScope.launch {
+                    if (socketGeneration != generation) return@launch
+                    val current = _uiState.value.pairedDesktop ?: return@launch
+                    if (current.deviceId != desktop.deviceId) return@launch
+                    backoff.markHandshakeOpened()
+                    _uiState.update {
+                        it.copy(
+                            connectionState = BridgeConnectionState.Connected(current.hostName, current.activeHost),
+                            lastDisconnectDiagnostic = null
+                        )
+                    }
+                    stabilityJob?.cancel()
+                    stabilityJob = viewModelScope.launch {
+                        delay(backoff.stabilityThresholdMs)
+                        if (socketGeneration == generation) backoff.resetIfStable()
+                    }
+                }
+            },
+            onEvent = { env ->
+                viewModelScope.launch {
+                    if (socketGeneration != generation) return@launch
+                    backoff.markInboundFrame()
+                    handleWsEnvelope(env)
+                }
+            },
+            onDisconnect = { diagnostic ->
+                viewModelScope.launch {
+                    if (socketGeneration != generation) return@launch
+                    val current = _uiState.value.pairedDesktop ?: return@launch
+                    stabilityJob?.cancel()
+                    stabilityJob = null
+                    backoff.markDisconnected()
+                    _uiState.update {
+                        it.copy(
+                            connectionState = BridgeConnectionState.Syncing(current.hostName, current.activeHost),
+                            lastDisconnectDiagnostic = diagnostic
+                        )
+                    }
+                    scheduleReconnect()
                 }
             }
         )
+    }
+
+    private fun scheduleReconnect() {
+        reconnectJob?.cancel()
+        val delayMs = backoff.nextDelayMs()
+        reconnectJob = viewModelScope.launch {
+            delay(delayMs)
+            reconnectJob = null
+            if (_uiState.value.pairedDesktop != null) reconnectDesktop()
+        }
     }
 
     private fun handleWsEnvelope(env: MobileWsEnvelope) {
@@ -821,6 +1043,12 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                     state.copy(snapshot = state.snapshot.copy(approvals = map))
                 }
             }
+            "decisions" -> {
+                val decisions = env.decisions ?: return
+                _uiState.update { state ->
+                    state.copy(snapshot = state.snapshot.copy(decisions = decisions))
+                }
+            }
         }
     }
 
@@ -834,7 +1062,7 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
             (it.isStandaloneWeb || it.id.startsWith("bot_and_")) && it.id !in incomingIds
         }
         if (localOnly.isEmpty()) return incoming
-        val groups = if (incoming.groups.isNotEmpty()) incoming.groups else listOf(SyncedGroup("grp_standalone", "个人智能体"))
+        val groups = if (incoming.groups.isNotEmpty()) incoming.groups else listOf(SyncedGroup("grp_standalone", tr("个人智能体")))
         val fallbackGroupId = groups.first().id
         val groupIds = groups.mapTo(hashSetOf()) { it.id }
         val accounts = incoming.accounts.toMutableMap()

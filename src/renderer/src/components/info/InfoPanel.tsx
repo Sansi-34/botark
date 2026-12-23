@@ -1,15 +1,19 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { GeminiInfoSections } from '@/components/gemini/GeminiInfoSections'
+import { QwenInfoSections } from '@/components/qwen/QwenInfoSections'
+import { DoubaoInfoSections } from '@/components/doubao/DoubaoInfoSections'
 import { GeminiWebAccountSection, GeminiWebConversationsSection } from '@/components/gemini-web/GeminiWebInfoSections'
 import { setRoomAdministrator, useRooms } from '@/rooms/roomStore'
 import { useState } from 'react'
 import { Pencil, X } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { PaneHeader } from '@/components/layout/PaneHeader'
+import { TodayQuotaSection, TodayIdeasSection, TodayConnectorsSection, TodayTasksSection, TodayAutomationsSection, TodayMemoriesSection } from '@/components/today/TodayInfoSections'
 import { ApprovalsSection } from '@/components/muse/ApprovalsSection'
 import { AgentDiagnosticSection } from '@/components/muse/AgentDiagnosticSection'
 import { ComputerSection } from '@/components/muse/ComputerSection'
 import { GoalsSection } from '@/components/muse/GoalsSection'
+import { IdeaCardsSection } from '@/components/muse/IdeaCardsSection'
 import {
   GrokAccountAuthSection,
   GrokAgentsAndRoomsSection,
@@ -347,6 +351,16 @@ function OpenInfoPanel({
                     onClick={() => useBotStore.getState().selectBot(coordinationRoomId)}>{desktopCopy("打开调度对话", "Open coordination chat")}</button>
                 )}
               </Section>
+              {bot.platformId === 'today' && bot.activeAccountId && (
+                <>
+                  <TodayQuotaSection accountId={bot.activeAccountId} />
+                  <TodayIdeasSection accountId={bot.activeAccountId} />
+                  <TodayConnectorsSection accountId={bot.activeAccountId} />
+                  <TodayTasksSection accountId={bot.activeAccountId} />
+                  <TodayAutomationsSection accountId={bot.activeAccountId} />
+                  <TodayMemoriesSection accountId={bot.activeAccountId} />
+                </>
+              )}
               {bot.platformId === 'meta-muse' && bot.activeAccountId && (
                 <>
                   <QuotaSection accountId={bot.activeAccountId} />
@@ -393,6 +407,8 @@ function OpenInfoPanel({
                 </>
               )}
               {bot.platformId === 'gemini' && <GeminiInfoSections key={bot.activeAccountId} bot={bot} />}
+              {bot.platformId === 'qwen' && <QwenInfoSections key={bot.activeAccountId} bot={bot} />}
+              {bot.platformId === 'doubao' && <DoubaoInfoSections key={bot.activeAccountId} bot={bot} />}
               {bot.platformId === 'gemini-web' && bot.activeAccountId && (
                 <>
                   <GeminiWebAccountSection accountId={bot.activeAccountId} />
@@ -458,6 +474,7 @@ function OpenInfoPanel({
                   bot.platformId === 'meta-muse' && bot.activeAccountId ? (
                     <>
                       <GoalsSection accountId={bot.activeAccountId} />
+                      <IdeaCardsSection accountId={bot.activeAccountId} />
                       <MemorySection accountId={bot.activeAccountId} />
                       <SkillsSection accountId={bot.activeAccountId} />
                     </>

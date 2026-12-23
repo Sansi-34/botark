@@ -3,6 +3,7 @@ import { getNativeDisplayLocale, setNativeDisplayLocale } from './nativeDisplayC
 import { registerSlackIpc, stopSlack } from './slack/slackIpc'
 import { registerWorkspaceIpc, stopWorkspaces } from './mcp/hub'
 import { registerWorkspacePortalIpc, stopWorkspacePortals } from './mcp/workspacePortal'
+import { disposeCredentialBroker, registerCredentialVaultIpc } from './credentials/credentialIpc'
 import { maybeStartDispatchConnectorFromEnv, registerDispatchMcpIpc, stopDispatchConnector } from './mcp/dispatchIpc'
 import { join } from 'node:path'
 import { app, autoUpdater, BrowserWindow, ipcMain, Menu, shell } from 'electron'
@@ -25,12 +26,25 @@ import { registerCueIpc } from './cue/cueIpc'
 import { findCueCallbackArg, handleCueDesktopCallbackUrl } from './cue/cueDesktopHandoff'
 import { stopCueAccountWatch } from './cue/cueWatchManager'
 import { registerGeminiIpc, disposeGeminiIpc } from './gemini/geminiIpc'
+import { registerQwenIpc, disposeQwenIpc } from './qwen/qwenIpc'
+import { registerDoubaoIpc, disposeDoubaoIpc } from './doubao/doubaoIpc'
 import { registerGeminiWebIpc } from './gemini-web/geminiWebIpc'
 import { cancelAllGeminiWebRuns } from './gemini-web/geminiWebClient'
 import { registerDsBotIpc } from './dsbot/dsBotIpc'
 import { registerOrcaIpc, cancelAllOrcaRuns } from './orca/orcaIpc'
 import { cancelAllDsBotRuns } from './dsbot/dsBotClient'
 import { autoStartMobileSyncServer, registerMobileSyncIpc, stopMobileSyncServer } from './mobileSync/mobileSyncIpc'
+import { registerPeerSyncIpc, stopPeerSync } from './peersync/ipc'
+import { registerTodayIpc } from './today/todayIpc'
+import { clearNotificationBadge, registerNotificationsIpc } from './notifications/notificationsIpc'
+import { notifyOutboxRendererUnavailable, registerOutboxIpc } from './outbox/outboxIpc'
+import {
+  notifySchedulesRendererUnavailable,
+  registerSchedulesIpc,
+  startSchedules,
+  stopSchedules
+} from './schedules/schedulesIpc'
+import { todayCancelLogin } from './today/todayClient'
 import { applyAllStoredProxies } from './muse/accountProxy'
 import { closeAllLocalProxyBridges } from './localProxyBridge'
 import { hardenVaultFilePermissions, registerVaultIpc } from './securityVault'
@@ -182,7 +196,11 @@ function createMainWindow(): BrowserWindow {
 
   settingsRequests.rendererUnavailable()
   win.webContents.on('did-start-loading', () => {
-    if (win.webContents.isLoadingMainFrame()) settingsRequests.rendererUnavailable()
+    if (win.webContents.isLoadingMainFrame()) {
+      settingsRequests.rendererUnavailable()
+      notifySchedulesRendererUnavailable()
+      notifyOutboxRendererUnavailable()
+    }
   })
 
   // Embedded platform web sessions (hidden until the renderer attaches one).
@@ -262,27 +280,34 @@ let shutdownFinished = false
 
 app.on('before-quit', (event) => {
   quitting = true
+  clearNotificationBadge()
   if (shutdownFinished) return
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
+  stopSchedules()
+  disposeCredentialBroker()
   stopGrokAccountWatch('*')
   closeCelsiusWatcher('*')
   cancelHarkWatch('*')
   cancelAllHermesRuns('*')
   cancelAllAntigravityRuns('*')
   disposeGeminiIpc()
+  disposeQwenIpc()
+  disposeDoubaoIpc()
   cancelAllGeminiWebRuns('*')
   cancelAllDsBotRuns('*')
   cancelAllOrcaRuns('*')
   stopCueAccountWatch('*')
+  todayCancelLogin()
   disposeAllMuseManagers()
   const cleanup = Promise.allSettled([
     stopSlack(),
     stopWorkspaces(),
     stopWorkspacePortals(),
-    stopDispatchConnector(),
+    stopDispatchConnector({ awaitPending: true }),
     stopMobileSyncServer(),
+    stopPeerSync(),
     closeAllLocalProxyBridges()
   ])
   const deadline = new Promise<void>((resolve) => {
@@ -310,18 +335,34 @@ app.whenReady().then(async () => {
   registerAntigravityIpc()
   registerCueIpc()
   registerGeminiIpc(() => mainWindow)
+  registerQwenIpc(() => mainWindow)
+  registerDoubaoIpc(() => mainWindow)
   registerGeminiWebIpc()
   registerDsBotIpc()
   registerOrcaIpc(() => mainWindow)
+  registerTodayIpc(() => mainWindow)
   registerMobileSyncIpc()
+  registerPeerSyncIpc()
   void autoStartMobileSyncServer()
   registerVaultIpc()
   registerWorkspaceIpc(() => mainWindow)
   registerWorkspacePortalIpc(() => mainWindow)
   registerDispatchMcpIpc(() => mainWindow)
+  registerCredentialVaultIpc(() => mainWindow)
   void maybeStartDispatchConnectorFromEnv()
   registerSlackIpc(() => mainWindow)
   registerDisplayIpc()
+  if (process.platform === 'win32') {
+    try {
+      app.setAppUserModelId('com.qybaihe.botark')
+    } catch {
+      /* older Windows / dev builds continue without an explicit AppUserModelID */
+    }
+  }
+  registerNotificationsIpc(() => mainWindow)
+  registerSchedulesIpc(() => mainWindow)
+  registerOutboxIpc(() => mainWindow)
+  startSchedules()
   mainWindow = createMainWindow()
   readyForDeepLinks = true
   const initialCueCallback = findCueCallbackArg(process.argv)

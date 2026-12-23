@@ -1,12 +1,15 @@
 import type { AttachmentMeta, PlatformId } from '@adapters/types'
-import type { HermesApprovalView, MuseMediaPartView } from '@shared/ipc'
+import type { MuseMediaPartView } from '@shared/ipc'
 import type {
   MobilePlatformId,
   MobileSyncedAccount,
+  MobileSyncedApproval,
   MobileSyncedBot,
+  MobileSyncedDecision,
   MobileSyncedGroup,
   MobileSyncedMessage,
   MobileSyncedRoom,
+  MobileSyncedRoomMemory,
   MobileSyncedRoomMessage,
   MobileWorkspaceSnapshot
 } from '@shared/mobileSync'
@@ -31,8 +34,8 @@ const MAX_MOBILE_VIDEO_BYTES = 8 * 1024 * 1024
  * desktop server strips it back out for clients that have not advertised the
  * `orca-platform-v1` capability (see `stripOrcaFromMobileSnapshot`).
  */
-export function isDesktopOnlyMobilePlatform(platformId: PlatformId): platformId is 'gemini' | 'gemini-web' {
-  return platformId === 'gemini' || platformId === 'gemini-web'
+export function isDesktopOnlyMobilePlatform(platformId: PlatformId): platformId is 'gemini' | 'gemini-web' | 'qwen' | 'doubao' | 'today' {
+  return platformId === 'gemini' || platformId === 'gemini-web' || platformId === 'qwen' || platformId === 'doubao' || platformId === 'today'
 }
 
 const resolvedMediaCache = new Map<string, MuseMediaPartView>()
@@ -253,6 +256,10 @@ interface CachedMobileRoom {
   tasksOut: MobileSyncedRoom['tasks']
   messagesOut: MobileSyncedRoomMessage[]
   liveReplyOut: MobileSyncedRoomMessage | undefined
+  memoryRef: CollabRoom['memory']
+  memoryOut: MobileSyncedRoomMemory | undefined
+  promptBudget: CollabRoom['promptBudget']
+  promptBudgetOut: MobileSyncedRoom['promptBudget']
   mapped: MobileSyncedRoom
 }
 
@@ -263,7 +270,8 @@ interface CachedMobileRoom {
  */
 export function createMobileSnapshotBuilder(): (
   onMediaResolved?: () => void,
-  approvals?: Record<string, HermesApprovalView[]>
+  approvals?: Record<string, MobileSyncedApproval[]>,
+  decisions?: readonly MobileSyncedDecision[]
 ) => MobileWorkspaceSnapshot {
   let accountsRef: Record<string, BotAccount> | undefined
   let accountsOut: Record<string, MobileSyncedAccount> = {}
@@ -279,9 +287,13 @@ export function createMobileSnapshotBuilder(): (
   let collapsedRef: Record<string, boolean> | undefined
   let groupsOut: MobileSyncedGroup[] = []
 
-  let approvalsSource: Record<string, HermesApprovalView[]> | undefined
+  let approvalsSource: Record<string, MobileSyncedApproval[]> | undefined
   let approvalsAccountsRef: Record<string, BotAccount> | undefined
-  let approvalsOut: Record<string, HermesApprovalView[]> = {}
+  let approvalsOut: Record<string, MobileSyncedApproval[]> = {}
+
+  let decisionsSource: readonly MobileSyncedDecision[] | undefined
+  let decisionsAccountsRef: Record<string, MobileSyncedAccount> | undefined
+  let decisionsOut: MobileSyncedDecision[] = []
 
   let onlineBotsRef: readonly Bot[] | undefined
   let onlineAccountsRef: Record<string, BotAccount> | undefined
@@ -291,6 +303,7 @@ export function createMobileSnapshotBuilder(): (
   const roomMessageCache = new WeakMap<RoomMessage, CachedRoomMessage>()
   const botTailCache = new Map<string, CachedBotTail>()
   const roomCache = new WeakMap<CollabRoom, CachedMobileRoom>()
+  const lastRoomCacheById = new Map<string, CachedMobileRoom>()
   let messagesOut: Record<string, MobileSyncedMessage[]> = {}
   let roomsOut: MobileSyncedRoom[] = []
   let lastMediaVersion = -1
@@ -342,7 +355,8 @@ export function createMobileSnapshotBuilder(): (
 
   return function buildWorkspaceSnapshot(
     onMediaResolved?: () => void,
-    approvals: Record<string, HermesApprovalView[]> = {}
+    approvals: Record<string, MobileSyncedApproval[]> = {},
+    decisions?: readonly MobileSyncedDecision[]
   ): MobileWorkspaceSnapshot {
     const s = useBotStore.getState()
     const roomState = useRooms.getState()
@@ -464,6 +478,20 @@ export function createMobileSnapshotBuilder(): (
       )
     }
 
+    if (decisions !== undefined && (decisionsSource !== decisions || decisionsAccountsRef !== accountsOut)) {
+      decisionsSource = decisions
+      decisionsAccountsRef = accountsOut
+      const filtered = decisions.filter(
+        (decision) =>
+          decision.source === 'internal' ||
+          Object.hasOwn(accountsOut, decision.accountId) ||
+          (decision.botId !== undefined && botPlatformById.has(decision.botId))
+      )
+      const same =
+        filtered.length === decisionsOut.length && filtered.every((item, index) => item === decisionsOut[index])
+      if (!same) decisionsOut = filtered
+    }
+
     if (onlineBotsRef !== s.bots || onlineAccountsRef !== s.accounts) {
       onlineBotsRef = s.bots
       onlineAccountsRef = s.accounts
@@ -484,7 +512,7 @@ export function createMobileSnapshotBuilder(): (
       const turnProgress = roomState.turnProgress[room.id]
       const liveReply = roomState.liveReplies[room.id]
       const lastMessage = room.messages.at(-1)
-      const cached = roomCache.get(room)
+      const cached = roomCache.get(room) ?? lastRoomCacheById.get(room.id)
 
       const roomBaseUnchanged =
         cached &&
@@ -503,7 +531,9 @@ export function createMobileSnapshotBuilder(): (
         cached.roomMembersRef === room.members &&
         cached.messagesRef === room.messages &&
         cached.messageCount === room.messages.length &&
-        cached.lastMessage === lastMessage
+        cached.lastMessage === lastMessage &&
+        cached.memoryRef === room.memory &&
+        cached.promptBudget === room.promptBudget
 
       if (
         roomBaseUnchanged &&
@@ -544,13 +574,13 @@ export function createMobileSnapshotBuilder(): (
         cached.messageCount === room.messages.length &&
         cached.lastMessage === lastMessage
 
-      let taskSnapshot = cached && roomBaseUnchanged ? cached.taskSnapshot : undefined
-      if (!taskSnapshot) {
-        taskSnapshot = deriveRoomTasks(room, { speaker, error, onlineBotIds })
-      }
+      // Task derivation does not depend on room.memory, so memory-only updates reuse it.
       const sameTaskSnapshot = Boolean(
-        cached && roomMetaUnchanged && cached.taskSnapshot === taskSnapshot
+        cached && roomMetaUnchanged && cached.onlineBotIds === onlineBotIds
       )
+      const taskSnapshot = sameTaskSnapshot && cached
+        ? cached.taskSnapshot
+        : deriveRoomTasks(room, { speaker, error, onlineBotIds })
       const roomMembersById = cached?.roomMembersRef === room.members
         ? cached.roomMembersById
         : new Map(room.members.map((m) => [m.botId, m]))
@@ -606,12 +636,35 @@ export function createMobileSnapshotBuilder(): (
           : mapRoomMessageCached(liveReply, onMediaResolved)
       }
 
+      const memoryOut: MobileSyncedRoomMemory | undefined = !room.memory
+        ? undefined
+        : cached?.memoryRef === room.memory
+          ? cached.memoryOut
+          : {
+              coveredCount: room.memory.coveredCount,
+              foldedCount: room.memory.foldedCount,
+              decisions: room.memory.decisions.map((d) => `[${d.author}] ${d.text}`),
+              artifacts: room.memory.artifacts.map((a) => a.ref),
+              digest: room.memory.digest.map((d) => `#${d.index} ${d.author}: ${d.text}`),
+              ...(room.memory.archive?.length ? { archivedDecisions: room.memory.archive.map((d) => `[${d.author}] ${d.text}`) } : {}),
+              ...(room.memory.notes ? { notes: room.memory.notes } : {}),
+              updatedAtMs: room.memory.updatedAt
+            }
+
+      const promptBudgetOut: MobileSyncedRoom['promptBudget'] = !room.promptBudget
+        ? undefined
+        : cached?.promptBudget === room.promptBudget
+          ? cached.promptBudgetOut
+          : { ...room.promptBudget, preset: room.promptBudget.preset ?? 'default' }
+
       const sameRoomOutput = Boolean(
         cached &&
         sameTaskSnapshot &&
         cached.turnProgress === turnProgress &&
         cached.liveReplyOut === liveReplyOut &&
-        cached.messagesOut === messagesForRoom
+        cached.messagesOut === messagesForRoom &&
+        cached.memoryOut === memoryOut &&
+        cached.promptBudgetOut === promptBudgetOut
       )
       const mapped: MobileSyncedRoom = sameRoomOutput && cached
         ? cached.mapped
@@ -633,9 +686,11 @@ export function createMobileSnapshotBuilder(): (
             tasks: tasksOut,
             messages: messagesForRoom,
             ...(liveReplyOut ? { liveReply: liveReplyOut } : {}),
+            ...(memoryOut ? { memory: memoryOut } : {}),
+            ...(promptBudgetOut ? { promptBudget: promptBudgetOut } : {}),
             updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
           }
-      roomCache.set(room, {
+      const cacheEntry: CachedMobileRoom = {
         title: room.title,
         pinned: room.pinned,
         mode: room.mode,
@@ -661,10 +716,22 @@ export function createMobileSnapshotBuilder(): (
         tasksOut,
         messagesOut: messagesForRoom,
         liveReplyOut,
+        memoryRef: room.memory,
+        memoryOut,
+        promptBudget: room.promptBudget,
+        promptBudgetOut,
         mapped
-      })
+      }
+      roomCache.set(room, cacheEntry)
+      lastRoomCacheById.set(room.id, cacheEntry)
       if (roomsOut[i] !== mapped) sameRooms = false
       nextRooms.push(mapped)
+    }
+    if (lastRoomCacheById.size > roomState.rooms.length) {
+      const activeRoomIds = new Set(roomState.rooms.map((r) => r.id))
+      for (const id of lastRoomCacheById.keys()) {
+        if (!activeRoomIds.has(id)) lastRoomCacheById.delete(id)
+      }
     }
     if (!sameRooms || nextRooms.length !== roomsOut.length) roomsOut = nextRooms
     lastMediaVersion = mediaCacheVersion
@@ -679,7 +746,8 @@ export function createMobileSnapshotBuilder(): (
       accounts: accountsOut,
       messages: messagesOut,
       approvals: approvalsOut,
-      rooms: roomsOut
+      rooms: roomsOut,
+      ...(decisions !== undefined ? { decisions: decisionsOut } : {})
     }
   }
 }

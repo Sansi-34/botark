@@ -1,9 +1,36 @@
 import { getEventBot } from './sessionEvents'
 import { adapterRegistry } from "@adapters/registry"
-import type { AdapterEvent, PlatformId } from "@adapters/types"
+import type { AdapterEvent, IncomingMessage, PlatformId } from "@adapters/types"
 import { useBotStore } from "@/store/botStore"
+import { useDsBotSecretsStore } from "@/store/dsBotSecretsStore"
+import { usePeerSelection } from "@/services/peerSelection"
 import { HISTORY_POLL_INTERVAL_MS, historyRefreshCoordinator, type HistoryRefreshReason } from "@/store/historyRefresh"
 import { replyWatchdog as watchdog } from "@/store/replyWatchdog"
+import { appendSpontaneousBotMessage } from "@/rooms/roomStore"
+import { notifyBotReply } from "@/services/desktopNotifications"
+import type { Bot } from "@/types"
+
+const SPONTANEOUS_RECENT_TURN_MS = 10 * 60_000
+
+function shouldForwardSpontaneousMessage(
+  store: ReturnType<typeof useBotStore.getState>,
+  bot: Bot,
+  message: IncomingMessage
+): boolean {
+  if (!message.spontaneous || message.replyTo) return false
+  const text = message.text.trim()
+  if (!text || /^\s*\[TOOL\]/i.test(text)) return false
+  if (store.typing[bot.id] || store.activity[message.accountId]?.busy) return false
+  const now = Date.now()
+  const prior = store.messages[bot.id] ?? []
+  for (let i = prior.length - 1; i >= 0; i--) {
+    const entry = prior[i]!
+    if (entry.role !== "user" || entry.accountId !== message.accountId) continue
+    if (entry.delivery === "sending" || entry.delivery === "accepted") return false
+    if (now - (entry.createdAt ?? 0) < SPONTANEOUS_RECENT_TURN_MS) return false
+  }
+  return true
+}
 
 /** Clear stale "thinking" and flag the unanswered message. */
 function checkStalledReplies(): void {
@@ -27,6 +54,7 @@ function isDocumentVisible(): boolean {
 
 function refreshOpenBot(reason: HistoryRefreshReason): void {
   const store = useBotStore.getState()
+  if (usePeerSelection.getState().selectedPeerId) return
   if (!store.selectedBotId || store.settingsOpen || store.canvasOpen || store.webSessionOpen) return
   const bot = store.bots.find((b) => b.id === store.selectedBotId)
   if (!bot) return
@@ -44,7 +72,10 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
       const bot = getEventBot(store.bots, accountId, message.conversationId, message.sessionId)
       if (!bot) return
       watchdog.touch(bot.id)
+      const forwardToRooms = shouldForwardSpontaneousMessage(store, bot, message)
       store.receiveMessage({ ...message, conversationId: bot.id })
+      if (forwardToRooms) appendSpontaneousBotMessage(bot.id, message.text, message.id)
+      notifyBotReply(bot, message)
       break
     }
     case "typing": {
@@ -82,7 +113,8 @@ function handleEvent(platformId: PlatformId, event: AdapterEvent): void {
           event.widgets,
           event.tools,
           event.media,
-          event.richWidgets
+          event.richWidgets,
+          event.sessionId
         )
       }
       break
@@ -274,6 +306,12 @@ export function startAdapterBridge(): () => void {
                   media: event.media,
                   richWidgets: event.richWidgets
                 })
+                notifyBotReply(matchingBot, {
+                  id: event.messageId,
+                  accountId: event.accountId,
+                  text: event.text || "",
+                  media: event.media
+                })
               }
             }
           }
@@ -338,10 +376,19 @@ export function startAdapterBridge(): () => void {
   if (dsBotBridge?.onEvent) {
     unsubscribers.push(
       dsBotBridge.onEvent((event) => {
+        if (event.type === "secrets") {
+          useDsBotSecretsStore.getState().applySnapshot(event.snapshot)
+          return
+        }
         const store = useBotStore.getState()
         if (!store.accounts[event.accountId]) return
         if (event.type === "roster_changed") {
           void store.syncDsBotAccountBots(event.accountId).catch(() => undefined)
+          void useDsBotSecretsStore.getState().refresh(event.accountId).catch(() => undefined)
+          return
+        }
+        if (event.type === "login" && !event.signedIn) {
+          useDsBotSecretsStore.getState().clearAccount(event.accountId)
           return
         }
         if (event.type === "stream" && !event.conversationId && event.agentId) {
@@ -359,17 +406,22 @@ export function startAdapterBridge(): () => void {
               if (event.text) {
                 store.applyMessageDelta(event.messageId, targetBot.id, event.accountId, event.text)
               }
+            } else if (event.text) {
+              const incoming: IncomingMessage = {
+                id: event.messageId,
+                conversationId: targetBot.id,
+                accountId: event.accountId,
+                text: event.text,
+                createdAt: Date.now(),
+                spontaneous: true
+              }
+              const forwardToRooms = shouldForwardSpontaneousMessage(store, targetBot, incoming)
+              store.finishReply(targetBot.id)
+              store.receiveMessage(incoming)
+              if (forwardToRooms) appendSpontaneousBotMessage(targetBot.id, incoming.text, incoming.id)
+              notifyBotReply(targetBot, incoming)
             } else {
               store.finishReply(targetBot.id)
-              if (event.text) {
-                store.receiveMessage({
-                  id: event.messageId,
-                  conversationId: targetBot.id,
-                  accountId: event.accountId,
-                  text: event.text,
-                  createdAt: Date.now()
-                })
-              }
             }
           }
         }

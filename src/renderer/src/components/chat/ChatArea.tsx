@@ -4,7 +4,15 @@ import { MuseBrowserCard } from '../muse/MuseBrowserCard'
 import { lazy, memo, Suspense, useCallback, useEffect, useRef } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import type { AttachmentMeta, PlatformId } from '@adapters/types'
+import { createId } from '@shared/id'
+import {
+  OUTBOX_MAX_ATTACHMENTS,
+  OUTBOX_MAX_ATTACHMENT_APPROX_MB,
+  checkOutboxAttachmentLimits,
+  validateOutboxEnqueueDraft
+} from '@shared/outbox'
 import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
+import { BotOutboxPanel } from '@/components/outbox/OutboxPanel'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { getPlatformInspector } from '@/components/info/platformInspector'
@@ -13,6 +21,8 @@ const OnboardingStage = lazy(() =>
 )
 import { getBotAccounts } from '@/lib/selectors'
 import { useBotStore } from '@/store/botStore'
+import { useDsBotSecretsStore } from '@/store/dsBotSecretsStore'
+import { useOutboxStore } from '@/store/outboxStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { ChatHeader } from './ChatHeader'
 import { Composer } from './Composer'
@@ -43,12 +53,15 @@ const PLATFORM_LOGIN_LABELS: Record<PlatformId, string> = {
   hark: '使用 Hark 登录',
   dot: '使用 ChatGPT Dot 登录',
   gemini: '配置 Gemini API Key 连接',
+  qwen: '配置 Qwen API Key 连接',
+  doubao: '配置 Doubao API Key 连接',
   'gemini-web': '登录 Gemini 网页版',
   hermes: '配置 Hermes 连接',
   antigravity: '使用 Antigravity 登录',
   cue: '使用 Cue 登录',
   'ds-bot': '配置 DS Bot 连接',
-  orca: '配置 Orca 连接'
+  orca: '配置 Orca 连接',
+  today: '使用 Today 登录'
 }
 
 function ConversationIntro({
@@ -114,6 +127,7 @@ export function ChatArea() {
   const accounts = useBotStore(useShallow((s) => bot ? getBotAccounts(bot, s.accounts) : NO_ACCOUNTS))
   const messages = useBotStore((s) => (s.selectedBotId ? s.messages[s.selectedBotId] : undefined) ?? NO_MESSAGES)
   const typing = useBotStore((s) => (s.selectedBotId ? s.typing[s.selectedBotId] === true : false))
+  const activity = useBotStore((s) => (bot ? s.activity[bot.activeAccountId] : undefined))
   const sendMessage = useBotStore((s) => s.sendMessage)
   const retryMessage = useBotStore((s) => s.retryMessage)
   const cancelGeneration = useBotStore((s) => s.cancelGeneration)
@@ -130,6 +144,15 @@ export function ChatArea() {
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
   const activeDocument = useBotStore((s) => s.activeDocument)
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
+  const hasPendingDsBotSecrets = useDsBotSecretsStore((s) => {
+    if (bot?.platformId !== 'ds-bot' || !bot.activeAccountId || (bot.selectedAgentId ?? '').startsWith('room:')) return false
+    const view = s.byAccount[bot.activeAccountId]
+    return Boolean(
+      view?.requests.some(
+        (r) => r.status === 'pending' && r.roomId === undefined && (!bot.selectedAgentId || r.agentId === bot.selectedAgentId)
+      )
+    )
+  })
 
   const activeAccount = accounts.find((account) => account.id === bot?.activeAccountId)
   const botId = bot?.id
@@ -151,6 +174,61 @@ export function ChatArea() {
       if (botId) void sendMessage(botId, text, attachments)
     },
     [botId, sendMessage]
+  )
+  const onQueue = useCallback(
+    async (text: string, attachments: AttachmentMeta[] = []): Promise<{ ok: boolean; error?: string }> => {
+      const state = useBotStore.getState()
+      const current = botId ? state.bots.find((b) => b.id === botId) : undefined
+      if (!current || (!text.trim() && attachments.length === 0)) return { ok: false }
+      const violation = checkOutboxAttachmentLimits(attachments)
+      if (violation === 'count') {
+        return {
+          ok: false,
+          error: t(
+            'Queued follow-ups support up to {max} attachments. Remove some attachments or send directly when online.',
+            { max: OUTBOX_MAX_ATTACHMENTS }
+          )
+        }
+      }
+      if (violation === 'size') {
+        return {
+          ok: false,
+          error: t(
+            'Attachments are too large to queue (max {maxMb} MB total). Send directly when online or attach smaller files.',
+            { maxMb: OUTBOX_MAX_ATTACHMENT_APPROX_MB }
+          )
+        }
+      }
+      const replyTarget = state.replyingTo[current.id]
+      const validated = validateOutboxEnqueueDraft({
+        id: createId('out'),
+        target: {
+          kind: 'bot',
+          botId: current.id,
+          accountId: current.activeAccountId,
+          ...(current.activeSessionId ? { sessionId: current.activeSessionId } : {}),
+          ...(current.selectedAgentId ? { agentId: current.selectedAgentId } : {}),
+          ...(current.hermesSessionKey ? { hermesSessionKey: current.hermesSessionKey } : {})
+        },
+        text,
+        ...(attachments.length > 0 ? { attachments } : {}),
+        ...(replyTarget ? { replyToId: replyTarget.entryId, replyQuote: replyTarget.quote } : {})
+      })
+      if (!validated.ok) {
+        return { ok: false, error: t('Could not queue follow-up: {reason}', { reason: validated.error }) }
+      }
+      try {
+        await useOutboxStore
+          .getState()
+          .enqueue(validated.value, { draftEpoch: state.getConversationEpoch(current.id) })
+        useBotStore.getState().setReplyTarget(current.id, null)
+        return { ok: true }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        return { ok: false, error: t('Could not queue follow-up: {reason}', { reason }) }
+      }
+    },
+    [botId]
   )
   const onRetry = useCallback(
     (messageId: string) => {
@@ -209,6 +287,12 @@ export function ChatArea() {
       case 'gemini':
         useBotStore.getState().setSettingsOpen(true, 'gemini-accounts')
         return
+      case 'qwen':
+        useBotStore.getState().setSettingsOpen(true, 'qwen-accounts')
+        return
+      case 'doubao':
+        useBotStore.getState().setSettingsOpen(true, 'doubao-accounts')
+        return
       case 'hermes':
         useBotStore.getState().setSettingsOpen(true, 'hermes-accounts')
         return
@@ -223,6 +307,9 @@ export function ChatArea() {
         return
       case 'orca':
         useBotStore.getState().setSettingsOpen(true, 'orca-accounts')
+        return
+      case 'today':
+        useBotStore.getState().setSettingsOpen(true, 'today-accounts')
         return
     }
   }
@@ -269,7 +356,7 @@ export function ChatArea() {
               <MuseBrowserCard accountId={activeAccount.id} sessionId={bot.activeSessionId}
                 replyId={latestMuseReply?.id} typing={typing} activeHint={museBrowserHint} />
             )}
-            {messages.length === 0 && !typing ? (
+            {messages.length === 0 && !typing && !hasPendingDsBotSecrets ? (
               <ConversationIntro
                 bot={bot}
                 canSend={canSend}
@@ -293,6 +380,7 @@ export function ChatArea() {
           </>
         )}
         <div className={showWebSession && activeAccount ? 'hidden' : 'contents'}>
+          <BotOutboxPanel botId={bot.id} accountId={bot.activeAccountId} />
           <ChatComposer
             key={draftTarget.instanceKey}
             draftKey={draftTarget.draftKey}
@@ -300,7 +388,9 @@ export function ChatArea() {
             bot={bot}
             account={activeAccount}
             typing={typing}
+            busy={typing || Boolean(activity?.busy) || activeAccount?.status === 'busy'}
             onSend={onSend}
+            onQueue={onQueue}
             onCancel={onCancel}
             onConnect={onConnect}
             onMuseLogin={onMuseLogin}

@@ -1,6 +1,36 @@
+import {
+  CREDENTIAL_VAULT_CHANNEL,
+  CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL,
+  CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL,
+  type CredentialOpenWebSessionEvent
+} from '@shared/credentialVault'
 import { DISPLAY_LOCALE_CHANNEL, isDisplayLocale } from '@shared/displayLocale'
-import { DISPATCH_MCP_CHANNEL } from '@shared/dispatchMcp'
+import { DISPATCH_MCP_CHANNEL, DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL } from '@shared/dispatchMcp'
+import {
+  NOTIFICATIONS_CHANNEL,
+  NOTIFICATIONS_CLICK_CHANNEL,
+  NOTIFICATIONS_STATE_CHANGED_CHANNEL,
+  type DesktopNotificationClick,
+  type NotificationState,
+  type NotificationsRequest
+} from '@shared/notifications'
+import {
+  OUTBOX_CHANNEL,
+  OUTBOX_CHANGED_CHANNEL,
+  type OutboxRequest,
+  type OutboxStateView
+} from '@shared/outbox'
+import {
+  SCHEDULES_CHANNEL,
+  SCHEDULES_CHANGED_CHANNEL,
+  SCHEDULES_DISPATCH_CHANNEL,
+  type ScheduleDispatchRequest,
+  type SchedulesRequest,
+  type SchedulesStateView
+} from '@shared/schedules'
 import type { GeminiEvent } from '@shared/gemini'
+import type { QwenEvent } from '@shared/qwen'
+import type { DoubaoEvent } from '@shared/doubao'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
 import { WORKSPACE_CHANNEL } from '@shared/workspace'
@@ -13,11 +43,14 @@ import {
   DOT_CHANNELS,
   DS_BOT_CHANNELS,
   GEMINI_CHANNELS,
+  QWEN_CHANNELS,
+  DOUBAO_CHANNELS,
   GEMINI_WEB_CHANNELS,
   GROK_CHANNELS,
   HARK_CHANNELS,
   HERMES_CHANNELS,
   ORCA_CHANNELS,
+  TODAY_CHANNELS,
   MUSE_CHANNELS,
   UPDATE_CHANNELS,
   VAULT_CHANNELS,
@@ -34,6 +67,7 @@ import {
   type MuseMainEvent,
   type UpdateStatusEvent
 } from '@shared/ipc'
+import { PEER_SYNC_CHANNELS, type PeerInbound, type PeerSyncStateView } from '@shared/peerSync'
 import {
   MOBILE_SYNC_CHANNELS,
   type MobileRelayCommand,
@@ -181,6 +215,17 @@ const bridge: BotHubBridge = {
       return () => ipcRenderer.removeListener(DOT_CHANNELS.event, handler)
     }
   },
+  today: {
+    authStatus: (accountId) => ipcRenderer.invoke(TODAY_CHANNELS.authStatus, accountId),
+    listAccounts: () => ipcRenderer.invoke(TODAY_CHANNELS.listAccounts),
+    importCredentials: (request) => ipcRenderer.invoke(TODAY_CHANNELS.importCredentials, request),
+    clearAuth: (accountId) => ipcRenderer.invoke(TODAY_CHANNELS.clearAuth, accountId),
+    sendMessage: (request) => ipcRenderer.invoke(TODAY_CHANNELS.sendMessage, request),
+    messages: (request) => ipcRenderer.invoke(TODAY_CHANNELS.messages, request),
+    rpc: (request) => ipcRenderer.invoke(TODAY_CHANNELS.rpc, request),
+    openLogin: (accountId) => ipcRenderer.invoke(TODAY_CHANNELS.openLogin, accountId),
+    cancelLogin: (accountId) => ipcRenderer.invoke(TODAY_CHANNELS.cancelLogin, accountId)
+  },
   hermes: {
     configure: (request) => ipcRenderer.invoke(HERMES_CHANNELS.configure, request),
     detectLocal: (baseUrl) => ipcRenderer.invoke(HERMES_CHANNELS.detectLocal, baseUrl),
@@ -259,6 +304,46 @@ const bridge: BotHubBridge = {
       return () => ipcRenderer.removeListener(GEMINI_CHANNELS.event, handler)
     }
   },
+  qwen: {
+    config: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.config, ...args),
+    configure: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.configure, ...args),
+    verifyAndListModels: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.verifyAndListModels, ...args),
+    listAccounts: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.listAccounts, ...args),
+    clearAuth: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.clearAuth, ...args),
+    createSession: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.createSession, ...args),
+    listSessions: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.listSessions, ...args),
+    clearHistory: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.clearHistory, ...args),
+    getHistory: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.getHistory, ...args),
+    renameSession: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.renameSession, ...args),
+    deleteSession: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.deleteSession, ...args),
+    streamChat: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.streamChat, ...args),
+    cancelChat: (...args) => ipcRenderer.invoke(QWEN_CHANNELS.cancelChat, ...args),
+    onEvent: (listener) => {
+      const handler = (_event: unknown, payload: QwenEvent) => listener(payload)
+      ipcRenderer.on(QWEN_CHANNELS.event, handler)
+      return () => ipcRenderer.removeListener(QWEN_CHANNELS.event, handler)
+    }
+  },
+  doubao: {
+    config: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.config, ...args),
+    configure: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.configure, ...args),
+    verifyAndListModels: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.verifyAndListModels, ...args),
+    listAccounts: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.listAccounts, ...args),
+    clearAuth: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.clearAuth, ...args),
+    createSession: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.createSession, ...args),
+    listSessions: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.listSessions, ...args),
+    clearHistory: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.clearHistory, ...args),
+    getHistory: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.getHistory, ...args),
+    renameSession: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.renameSession, ...args),
+    deleteSession: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.deleteSession, ...args),
+    streamChat: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.streamChat, ...args),
+    cancelChat: (...args) => ipcRenderer.invoke(DOUBAO_CHANNELS.cancelChat, ...args),
+    onEvent: (listener) => {
+      const handler = (_event: unknown, payload: DoubaoEvent) => listener(payload)
+      ipcRenderer.on(DOUBAO_CHANNELS.event, handler)
+      return () => ipcRenderer.removeListener(DOUBAO_CHANNELS.event, handler)
+    }
+  },
   dsBot: {
     configure: (request) => ipcRenderer.invoke(DS_BOT_CHANNELS.configure, request),
     detectLocal: () => ipcRenderer.invoke(DS_BOT_CHANNELS.detectLocal),
@@ -266,6 +351,7 @@ const bridge: BotHubBridge = {
     listAccounts: () => ipcRenderer.invoke(DS_BOT_CHANNELS.listAccounts),
     clearAuth: (accountId) => ipcRenderer.invoke(DS_BOT_CHANNELS.clearAuth, accountId),
     rpc: (request) => ipcRenderer.invoke(DS_BOT_CHANNELS.rpc, request),
+    secretWrite: (request) => ipcRenderer.invoke(DS_BOT_CHANNELS.secretWrite, request),
     onEvent: (listener) => {
       const handler = (_event: unknown, payload: DsBotMainEvent) => listener(payload)
       ipcRenderer.on(DS_BOT_CHANNELS.event, handler)
@@ -295,13 +381,103 @@ const bridge: BotHubBridge = {
   },
   workspace: {
     manage: (scope, request) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, request),
-    run: (scope, tool, args, recipient) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, { op: 'run', tool, args, recipient })
+    run: (scope, tool, args, recipient, caller) => ipcRenderer.invoke(WORKSPACE_CHANNEL, scope, { op: 'run', tool, args, recipient, ...(caller ? { caller } : {}) })
   },
   workspacePortal: {
     manage: (request) => ipcRenderer.invoke(WORKSPACE_PORTAL_CHANNEL, request)
   },
   dispatchMcp: {
-    request: (request) => ipcRenderer.invoke(DISPATCH_MCP_CHANNEL, request)
+    request: (request) => ipcRenderer.invoke(DISPATCH_MCP_CHANNEL, request),
+    onDecisionsChanged: (listener) => {
+      const handler = () => listener()
+      ipcRenderer.on(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(DISPATCH_MCP_DECISIONS_CHANGED_CHANNEL, handler) }
+    }
+  },
+  peerSync: {
+    getState: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.getState),
+    start: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.start),
+    stop: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.stop),
+    rotateInvite: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.rotateInvite),
+    pair: (token) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.pair, token),
+    accept: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.accept, peerId),
+    decline: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.decline, peerId),
+    revoke: (peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revoke, peerId),
+    send: (peerId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.send, peerId, body),
+    createRoom: (title) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.createRoom, title),
+    addRoomMember: (roomId, peerId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.addRoomMember, roomId, peerId),
+    renameRoom: (roomId, title) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.renameRoom, roomId, title),
+    leaveRoom: (roomId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.leaveRoom, roomId),
+    sendRoom: (roomId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.sendRoom, roomId, body),
+    setRoomMuted: (roomId, muted) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRoomMuted, roomId, muted),
+    setRoomArchived: (roomId, archived) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRoomArchived, roomId, archived),
+    attachBot: (roomId, displayName, accountId, platformId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.attachBot, roomId, displayName, accountId, platformId),
+    listIsolatedBots: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.listIsolatedBots),
+    admitBot: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.admitBot, roomId, certId),
+    dispatchBot: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.dispatchBot, roomId, certId),
+    approveBot: (approvalId, nonce, roomId, rosterEpoch, certId, body) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.approveBot, approvalId, nonce, roomId, rosterEpoch, certId, body),
+    denyBot: (approvalId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.denyBot, approvalId),
+    recallBot: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.recallBot, roomId, certId),
+    revokeBotCert: (roomId, certId) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.revokeBotCert, roomId, certId),
+    setRelay: (enabled, url) => ipcRenderer.invoke(PEER_SYNC_CHANNELS.setRelay, enabled, url),
+    clearRelay: () => ipcRenderer.invoke(PEER_SYNC_CHANNELS.clearRelay),
+    onStateChanged: (listener) => {
+      const handler = (_event: unknown, payload: PeerSyncStateView) => listener(payload)
+      ipcRenderer.on(PEER_SYNC_CHANNELS.stateChanged, handler)
+      return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.stateChanged, handler)
+    },
+    onInbound: (listener) => {
+      const handler = (_event: unknown, payload: PeerInbound) => listener(payload)
+      ipcRenderer.on(PEER_SYNC_CHANNELS.inbound, handler)
+      return () => ipcRenderer.removeListener(PEER_SYNC_CHANNELS.inbound, handler)
+    }
+  },
+  credentialVault: {
+    request: (request) => ipcRenderer.invoke(CREDENTIAL_VAULT_CHANNEL, request),
+    onDecisionsChanged: (listener) => {
+      const handler = () => listener()
+      ipcRenderer.on(CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(CREDENTIAL_VAULT_DECISIONS_CHANGED_CHANNEL, handler) }
+    },
+    onOpenWebSession: (listener) => {
+      const handler = (_event: unknown, payload: CredentialOpenWebSessionEvent) => listener(payload)
+      ipcRenderer.on(CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(CREDENTIAL_VAULT_OPEN_WEB_SESSION_CHANNEL, handler) }
+    }
+  },
+  notifications: {
+    request: (request: NotificationsRequest) => ipcRenderer.invoke(NOTIFICATIONS_CHANNEL, request),
+    onClick: (listener) => {
+      const handler = (_event: unknown, payload: DesktopNotificationClick) => listener(payload)
+      ipcRenderer.on(NOTIFICATIONS_CLICK_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(NOTIFICATIONS_CLICK_CHANNEL, handler) }
+    },
+    onStateChanged: (listener) => {
+      const handler = (_event: unknown, state: NotificationState) => listener(state)
+      ipcRenderer.on(NOTIFICATIONS_STATE_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(NOTIFICATIONS_STATE_CHANGED_CHANNEL, handler) }
+    }
+  },
+  outbox: {
+    request: (request: OutboxRequest) => ipcRenderer.invoke(OUTBOX_CHANNEL, request),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, state: OutboxStateView) => listener(state)
+      ipcRenderer.on(OUTBOX_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(OUTBOX_CHANGED_CHANNEL, handler) }
+    }
+  },
+  schedules: {
+    request: (request: SchedulesRequest) => ipcRenderer.invoke(SCHEDULES_CHANNEL, request),
+    onChanged: (listener) => {
+      const handler = (_event: unknown, state: SchedulesStateView) => listener(state)
+      ipcRenderer.on(SCHEDULES_CHANGED_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(SCHEDULES_CHANGED_CHANNEL, handler) }
+    },
+    onDispatch: (listener) => {
+      const handler = (_event: unknown, payload: ScheduleDispatchRequest) => listener(payload)
+      ipcRenderer.on(SCHEDULES_DISPATCH_CHANNEL, handler)
+      return () => { ipcRenderer.removeListener(SCHEDULES_DISPATCH_CHANNEL, handler) }
+    }
   },
   mobileSync: {
     getState: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.getState),
@@ -363,6 +539,23 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.createRoomCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.createRoomCommand, handler)
+    },
+    onDecideDecisionCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: import('@shared/mobileSync').MobileDecisionDecideCommand) => {
+        Promise.resolve()
+          .then(() => listener(command))
+          .catch((error: unknown): import('@shared/mobileSync').MobileDecisionDecideResult => ({
+            ok: false,
+            status: 503,
+            code: 'unavailable',
+            message: error instanceof Error ? error.message : 'Desktop could not resolve the decision'
+          }))
+          .then((result) => {
+            ipcRenderer.send(MOBILE_SYNC_CHANNELS.decideDecisionCommandResult, requestId, result)
+          })
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.decideDecisionCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.decideDecisionCommand, handler)
     }
   },
   vault: {

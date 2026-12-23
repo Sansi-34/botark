@@ -8,6 +8,9 @@ export type McpTransportType = 'stdio' | 'streamable-http' | 'sse'
 export type McpConfigScope = 'global' | 'scope'
 export type McpServerSource = 'manual' | 'import' | 'detected' | 'hermes'
 
+/** Thrown when the user declines an MCP approval dialog. Kept byte-stable for IPC callers. */
+export const MCP_USER_CANCELED_MESSAGE = '用户已取消本次操作'
+
 export interface McpServerConfigInput {
   name: string
   transport?: McpTransportType | 'auto'
@@ -26,6 +29,8 @@ export interface WorkspaceServerView {
   name: string
   running: boolean
   enabled?: boolean
+  /** Explicit user consent to start this server on launch (never inferred from imported configs). */
+  autoStart?: boolean
   needsConfig?: boolean
   transport?: McpTransportType | 'auto'
   resolvedTransport?: McpTransportType
@@ -75,8 +80,21 @@ export interface WorkspaceOptimizeReport {
   summary: string
 }
 
+export type WorkspaceApprovalKind = 'start' | 'mcp' | 'file'
+
+export interface WorkspaceApprovalView {
+  id: string
+  kind: WorkspaceApprovalKind
+  ownerScope?: McpConfigScope
+  serverName?: string
+  tool?: string
+  recipient?: string
+  path?: string
+}
+
 export type WorkspaceRequest =
   | { op: 'status' | 'unbind' | 'dispose' }
+  | { op: 'clearApprovals'; all?: boolean }
   | { op: 'bind'; directory?: string }
   | { op: 'import'; targetScope?: McpConfigScope; autoStart?: boolean }
   | { op: 'upsert' | 'update'; previousName?: string; server: McpServerConfigInput; autoStart?: boolean }
@@ -92,7 +110,13 @@ export type WorkspaceRequest =
       selectedPaths?: string[]
       bindIfMissing?: boolean
     }
-  | { op: 'run'; tool: string; args: Record<string, unknown>; recipient: string }
+  | {
+      op: 'run'
+      tool: string
+      args: Record<string, unknown>
+      recipient: string
+      caller?: { botId?: string; accountId?: string }
+    }
   | { op: 'hermes'; accountId: string; configPath?: string }
 
 export interface WorkspaceView {
@@ -101,6 +125,7 @@ export interface WorkspaceView {
   persistedCount?: number
   servers: WorkspaceServerView[]
   tools: WorkspaceTool[]
+  rememberedApprovals?: WorkspaceApprovalView[]
   detectedConfigs?: DetectedMcpConfig[]
   lastReport?: WorkspaceOptimizeReport
   canceled?: boolean
@@ -109,7 +134,13 @@ export interface WorkspaceView {
 
 export interface WorkspaceBridge {
   manage(scope: string, request: Exclude<WorkspaceRequest, { op: 'run' }>): Promise<WorkspaceView>
-  run(scope: string, tool: string, args: Record<string, unknown>, recipient: string): Promise<string>
+  run(
+    scope: string,
+    tool: string,
+    args: Record<string, unknown>,
+    recipient: string,
+    caller?: { botId?: string; accountId?: string }
+  ): Promise<string>
 }
 
 export const WORKSPACE_CHANNEL = 'botark:workspace'

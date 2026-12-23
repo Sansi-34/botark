@@ -47,6 +47,10 @@ export async function cancelPlatformTurn(bot: Bot): Promise<void> {
       .catch(() => undefined)
   } else if (bot.platformId === 'gemini') {
     await bridge?.gemini?.cancelChat(bot.activeAccountId, { conversationId: bot.id, sessionId: bot.activeSessionId })
+  } else if (bot.platformId === 'qwen') {
+    await bridge?.qwen?.cancelChat(bot.activeAccountId, { conversationId: bot.id, sessionId: bot.activeSessionId })
+  } else if (bot.platformId === 'doubao') {
+    await bridge?.doubao?.cancelChat(bot.activeAccountId, { conversationId: bot.id, sessionId: bot.activeSessionId })
   } else if (bot.platformId === 'hermes' && bridge?.hermes?.rpc) {
     const res = await bridge.hermes.rpc({
       accountId: bot.activeAccountId,
@@ -78,6 +82,8 @@ export async function cancelPlatformTurn(bot: Bot): Promise<void> {
     if (res && res.ok === false) {
       throw new Error(res.message || '未能确认停止 DS Bot 运行')
     }
+  } else if (bot.platformId === 'today') {
+    // Today polling is aborted through the delivery AbortController in cancelGeneration.
   } else if (bot.platformId === 'orca' && bridge?.orca?.rpc) {
     const res = await bridge.orca.rpc({
       accountId: bot.activeAccountId,

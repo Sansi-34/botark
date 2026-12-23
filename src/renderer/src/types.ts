@@ -61,12 +61,15 @@ export interface Bot {
   unread: number
   /** Local-only: shown in the sidebar Pinned row. */
   pinned?: boolean
+  /** Platform-side group chat / room (e.g. Grok room, DS Bot room); listed under Group chats instead of Workspace. */
+  isGroup?: boolean
 }
 
 export type MessageRole = 'user' | 'bot'
 /** `no-reply`: the platform accepted the message but no answer was seen. */
 /** `accepted`: the platform took the message and the reply is still coming. */
-export type MessageDelivery = 'sending' | 'accepted' | 'sent' | 'failed' | 'no-reply'
+/** `superseded`: a newer message replaced this pending turn; not a send failure. */
+export type MessageDelivery = 'sending' | 'accepted' | 'sent' | 'failed' | 'no-reply' | 'superseded'
 
 export interface ChatToolCall {
   id: string
@@ -241,6 +244,8 @@ export interface ChatMessage {
   tools?: ChatToolCall[]
   /** Inbound image/file parts (not the same as user AttachmentMeta). */
   media?: ChatMediaPart[]
+  /** Local schedule ID when this user message was sent by a scheduled automation. */
+  scheduleId?: string
 }
 
 export interface BotActivity {

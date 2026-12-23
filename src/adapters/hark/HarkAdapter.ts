@@ -2,6 +2,7 @@ import { statusAfterSendFailure } from '../sendFailure'
 import { createId } from '@shared/id'
 import type { HarkMainEvent } from '@shared/ipc'
 import { harkProjectId } from '@shared/harkProjects'
+import { isHarkToolRunning, mapHarkToolCalls, type HarkRawToolCall } from '@shared/harkTools'
 import { getBotHubBridge } from '../meta-muse/electronBridge'
 import { harkRpc, type HarkRequest } from './harkRequests'
 import {
@@ -327,7 +328,64 @@ export class HarkAdapter implements PlatformAdapter {
       message.signal?.throwIfAborted()
       if (polled?.outcome === 'cancelled') throw new AdapterError('no-reply', 'Hark 回复已取消')
       if (polled?.outcome === 'failed') throw new AdapterError('no-reply', polled.error || 'Hark 回复失败')
-      const reply = polled?.outcome === 'timed-out' ? null : polled?.reply
+      let reply = polled?.outcome === 'timed-out' ? null : polled?.reply
+      const hasReplyPayload = Boolean(reply && (reply.content.trim() || reply.tools?.length || reply.media?.length || reply.richWidgets?.length))
+      if (!hasReplyPayload && (polled?.outcome === 'timed-out' || polled?.outcome === 'completed')) {
+        if (!hasReplyPayload) reply = null
+        // pollReply can miss a fast reply (e.g. room turns with a synthetic conversationId);
+        // fall back to the conversation snapshot and pick up any new assistant message.
+        try {
+          const snap = (await invokeHarkRpc(
+            {
+              accountId: message.accountId,
+              op: 'conversationSnapshot',
+              conversationId,
+              requestId: createId('hark_snapshot')
+            },
+            message.signal
+          )) as {
+            messages?: Array<{
+              id: string
+              role?: string
+              content?: string
+              createdAt?: number
+              isStreaming?: boolean
+              jobStatus?: string
+              error?: string
+              media?: import('../types').MuseMediaPart[]
+              toolCalls?: HarkRawToolCall[]
+              richWidgets?: import('../types').MuseRichWidget[]
+            }>
+          } | null
+          message.signal?.throwIfAborted()
+          const fresh = (snap?.messages ?? []).filter(
+            (m) =>
+              !afterIds.includes(m.id) &&
+              /assistant|bot|hark/i.test(m.role ?? '') &&
+              !m.isStreaming &&
+              !m.error &&
+              (!m.jobStatus || /^(completed|succeeded)$/i.test(m.jobStatus)) &&
+              !m.toolCalls?.some((tc) => isHarkToolRunning(tc.status)) &&
+              Boolean(m.content?.trim() || m.media?.length || m.toolCalls?.length || m.richWidgets?.length)
+          )
+          const last = fresh[fresh.length - 1]
+          if (last) {
+            reply = {
+              id: last.id,
+              content: last.content ?? '',
+              role: last.role ?? 'assistant',
+              media: last.media,
+              tools: mapHarkToolCalls(last.toolCalls),
+              richWidgets: last.richWidgets
+            } as NonNullable<typeof reply>
+          }
+        } catch (error) {
+          message.signal?.throwIfAborted()
+          if (error instanceof Error && error.name === 'AbortError') throw error
+          /* keep the original timeout outcome */
+        }
+      }
+      message.signal?.throwIfAborted()
       if (reply) {
         this.finishReply({
           id: reply.id.startsWith('hark_') ? reply.id : `hark_${reply.id}`,

@@ -1,7 +1,7 @@
 import { createServer } from 'node:http'
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { parse } from 'yaml'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -12,7 +12,7 @@ import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import type { BrowserWindow } from 'electron'
-import type { WorkspaceRequest, WorkspaceView } from '@shared/workspace'
+import { MCP_USER_CANCELED_MESSAGE, type WorkspaceRequest, type WorkspaceView } from '@shared/workspace'
 
 const mocks = vi.hoisted(() => ({
   open: vi.fn(),
@@ -52,7 +52,7 @@ vi.mock('../hermes/hermesStore', () => ({
   })
 }))
 
-import { registerWorkspaceIpc, stopWorkspaces } from './hub'
+import { onWorkspaceRootChanged, registerWorkspaceIpc, stopWorkspaces } from './hub'
 import { getMcpRegistryPath } from './mcpStore'
 import { dsBotServer } from '@shared/dsBotMcp'
 
@@ -76,6 +76,14 @@ const runTool = (
     recipient
   })
 
+async function persistedAutoStart(scopeId: string, serverName: string): Promise<boolean | undefined> {
+  const raw = JSON.parse(await readFile(getMcpRegistryPath(), 'utf8')) as {
+    globalServers?: Record<string, { autoStart?: boolean }>
+    scopes?: Record<string, { servers?: Record<string, { autoStart?: boolean }> }>
+  }
+  return raw.scopes?.[scopeId]?.servers?.[serverName]?.autoStart ?? raw.globalServers?.[serverName]?.autoStart
+}
+
 const sdkServerIndex = require.resolve('@modelcontextprotocol/sdk/server/index.js')
 const sdkStdio = require.resolve('@modelcontextprotocol/sdk/server/stdio.js')
 const sdkTypes = require.resolve('@modelcontextprotocol/sdk/types.js')
@@ -93,6 +101,20 @@ function stdioEchoScript(toolName = 'hello', extraInit = '', result = "{content:
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+function stdioMultiToolScript(toolNames: string[]) {
+  return [
+    `const { Server } = require(${JSON.stringify(sdkServerIndex)})`,
+    `const { StdioServerTransport } = require(${JSON.stringify(sdkStdio)})`,
+    `const { ListToolsRequestSchema, CallToolRequestSchema } = require(${JSON.stringify(sdkTypes)})`,
+    `const server = new Server({name:'multi',version:'1'}, {capabilities:{tools:{}}})`,
+    `server.setRequestHandler(ListToolsRequestSchema, async () => ({tools:${JSON.stringify(
+      toolNames.map((name) => ({ name, inputSchema: { type: 'object' } }))
+    )}}))`,
+    `server.setRequestHandler(CallToolRequestSchema, async (req) => ({content:[{type:'text',text:req.params.name+':'+JSON.stringify(req.params.arguments)}]}))`,
+    'server.connect(new StdioServerTransport())'
+  ].join('\n')
 }
 
 beforeEach(async () => {
@@ -280,6 +302,10 @@ describe('workspace MCP hub', () => {
     })
     expect(imported.importedCount).toBe(1)
     expect(imported.tools.map((t) => t.name)).toContain('vs_tool__vs')
+    expect(imported.servers.find((s) => s.name === 'vs.tool')).toMatchObject({
+      autoStart: true,
+      running: true
+    })
   })
 
   it('falls back from StreamableHTTP to legacy SSEClientTransport when transport is auto', async () => {
@@ -458,12 +484,45 @@ describe('workspace MCP hub', () => {
     }
   })
 
+  it('notifies workspace-root listeners before awaiting slow server shutdown on dispose', async () => {
+    const mcp = new Server({ name: 'Stalled dispose', version: '1' }, { capabilities: {} })
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => 'stalled-dispose',
+      enableJsonResponse: true
+    })
+    await mcp.connect(transport)
+    const http = createServer((req, res) => {
+      if (req.method === 'DELETE') return
+      void transport.handleRequest(req, res)
+    })
+    await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve))
+    try {
+      const port = (http.address() as { port: number }).port
+      await request('room', { op: 'upsert', autoStart: true, server: dsBotServer(port, 'disposing-fixture', 'scope') })
+      const events: string[] = []
+      const off = onWorkspaceRootChanged((scopeId) => events.push(scopeId))
+      let settled = false
+      const disposing = request('room', { op: 'dispose' }).then(() => { settled = true })
+      try {
+        await vi.waitFor(() => expect(events).toContain('room'), { timeout: 500 })
+        expect(settled).toBe(false)
+      } finally {
+        await disposing
+        off()
+      }
+    } finally {
+      await mcp.close()
+      http.closeAllConnections()
+      await new Promise<void>((resolve) => http.close(() => resolve()))
+    }
+  })
+
   it('uses fixed global cwd, restarts scoped servers after a workspace change, and routes aliases ending in underscores', async () => {
     const script = stdioEchoScript('cwd', '', "{structuredContent:{cwd:process.cwd()},isError:true}")
     const nodeTool = { command: process.execPath, args: ['-e', script] }
     await request('room', { op: 'upsert', autoStart: true, server: { ...nodeTool, name: 'global_', targetScope: 'global' } })
     expect(mocks.confirm.mock.lastCall?.[1]).toMatchObject({
-      message: 'Start MCP server global_', buttons: ['Cancel', 'Allow once'], defaultId: 0, cancelId: 0
+      message: 'Start MCP server global_', buttons: ['Cancel', 'Allow once', "Always allow (don't ask again)"], defaultId: 0, cancelId: 0
     })
     const warning = mocks.confirm.mock.lastCall?.[1].detail
     expect(warning).toContain(process.execPath)
@@ -634,5 +693,258 @@ describe('workspace MCP hub', () => {
       await stopWorkspaces()
       await mcp.close()
     }
+  })
+
+  it('persists explicit autoStart consent instead of treating imported servers as launch-enabled', async () => {
+    const file = join(root, 'auto.json')
+    await writeFile(
+      file,
+      JSON.stringify({
+        mcpServers: {
+          imported: { command: process.execPath, args: ['-e', stdioEchoScript('auto')] }
+        }
+      })
+    )
+    mocks.open.mockResolvedValue({ canceled: false, filePaths: [file] })
+    const imported = await request('room', { op: 'import' })
+    expect(imported.servers.find((s) => s.name === 'imported')).toMatchObject({
+      enabled: true,
+      autoStart: false,
+      running: false
+    })
+    expect(mocks.confirm).not.toHaveBeenCalled()
+    expect(await persistedAutoStart('room', 'imported')).toBe(false)
+
+    // Explicit start records launch consent.
+    const started = await request('room', { op: 'start', server: 'imported' })
+    expect(started.servers.find((s) => s.name === 'imported')).toMatchObject({
+      running: true,
+      autoStart: true
+    })
+    expect(await persistedAutoStart('room', 'imported')).toBe(true)
+
+    // Explicit stop clears it and survives a main-process restart.
+    const stopped = await request('room', { op: 'stop', server: 'imported' })
+    expect(stopped.servers.find((s) => s.name === 'imported')).toMatchObject({
+      running: false,
+      autoStart: false
+    })
+    await stopWorkspaces()
+    const rehydrated = await request('room', { op: 'status' })
+    expect(rehydrated.servers.find((s) => s.name === 'imported')).toMatchObject({
+      running: false,
+      autoStart: false
+    })
+
+    // Running consent also survives a restart (the renderer starts only these).
+    await request('room', { op: 'start', server: 'imported' })
+    await stopWorkspaces()
+    const optedIn = await request('room', { op: 'status' })
+    expect(optedIn.servers.find((s) => s.name === 'imported')).toMatchObject({
+      running: false,
+      autoStart: true
+    })
+    expect(await persistedAutoStart('room', 'imported')).toBe(true)
+  })
+
+  it('clears persisted autoStart consent when the user cancels a start dialog', async () => {
+    await request('room', {
+      op: 'upsert',
+      autoStart: true,
+      server: {
+        name: 'guarded',
+        transport: 'stdio',
+        command: process.execPath,
+        args: ['-e', stdioEchoScript('guarded')]
+      }
+    })
+    expect(await persistedAutoStart('room', 'guarded')).toBe(true)
+    await stopWorkspaces()
+    expect((await request('room', { op: 'status' })).servers.find((s) => s.name === 'guarded')).toMatchObject({
+      autoStart: true,
+      running: false
+    })
+
+    mocks.confirm.mockResolvedValueOnce({ response: 0 })
+    await expect(request('room', { op: 'start', server: 'guarded' })).rejects.toThrow(MCP_USER_CANCELED_MESSAGE)
+    expect(mocks.confirm).toHaveBeenCalledTimes(2)
+    expect(mocks.confirm.mock.lastCall?.[1].buttons).toEqual([
+      'Cancel', 'Allow once', "Always allow (don't ask again)"
+    ])
+    expect(await persistedAutoStart('room', 'guarded')).toBe(false)
+    const canceled = await request('room', { op: 'status' })
+    expect(canceled.servers.find((s) => s.name === 'guarded')).toMatchObject({
+      autoStart: false,
+      running: false
+    })
+    expect(canceled.rememberedApprovals).toEqual([])
+
+    // Cancelling after previously choosing Always allow (then resetting approvals) also clears autoStart.
+    mocks.confirm.mockResolvedValueOnce({ response: 2 })
+    await request('room', { op: 'start', server: 'guarded' })
+    expect(await persistedAutoStart('room', 'guarded')).toBe(true)
+    await stopWorkspaces()
+    await request('room', { op: 'clearApprovals' })
+    expect((await request('room', { op: 'status' })).rememberedApprovals).toEqual([])
+
+    mocks.confirm.mockResolvedValueOnce({ response: 0 })
+    await expect(request('room', { op: 'start', server: 'guarded' })).rejects.toThrow(MCP_USER_CANCELED_MESSAGE)
+    expect(await persistedAutoStart('room', 'guarded')).toBe(false)
+    expect((await request('room', { op: 'status' })).servers.find((s) => s.name === 'guarded')).toMatchObject({
+      autoStart: false,
+      running: false
+    })
+  })
+
+  it('binds remembered server-start approvals to exact server/scope/config and invalidates on edit', async () => {
+    mocks.confirm.mockResolvedValue({ response: 2 })
+    const scriptA = stdioEchoScript('alpha')
+    const baseServer = { transport: 'stdio' as const, command: process.execPath, args: ['-e', scriptA] }
+    await request('start-a', {
+      op: 'upsert', autoStart: true,
+      server: { ...baseServer, name: 'served', targetScope: 'global' }
+    })
+    expect(mocks.confirm).toHaveBeenCalledTimes(1)
+    await request('start-a', { op: 'stop', server: 'served', targetScope: 'global' })
+    await request('start-a', { op: 'start', server: 'served', targetScope: 'global' })
+    expect(mocks.confirm).toHaveBeenCalledTimes(1)
+
+    // Consent is scoped to the room/scope that approved it.
+    await request('start-a', { op: 'stop', server: 'served', targetScope: 'global' })
+    await request('start-b', { op: 'start', server: 'served', targetScope: 'global' })
+    expect(mocks.confirm).toHaveBeenCalledTimes(2)
+
+    // A different server name does not inherit consent.
+    await request('start-a', {
+      op: 'upsert', autoStart: true,
+      server: { ...baseServer, name: 'other', targetScope: 'global' }
+    })
+    expect(mocks.confirm).toHaveBeenCalledTimes(3)
+
+    const status = await request('start-a', { op: 'status' })
+    expect(status.rememberedApprovals?.map((item) => `${item.kind}:${item.serverName}`)).toEqual(
+      expect.arrayContaining(['start:served', 'start:other'])
+    )
+
+    // Editing the server command invalidates old consent across scopes.
+    await request('start-a', {
+      op: 'update', previousName: 'served', autoStart: true,
+      server: {
+        name: 'served', targetScope: 'global', transport: 'stdio', command: process.execPath,
+        args: ['-e', stdioEchoScript('beta')]
+      }
+    })
+    expect(mocks.confirm).toHaveBeenCalledTimes(4)
+    expect((await request('start-b', { op: 'status' })).rememberedApprovals).toEqual([])
+
+    // Allow once is never persisted.
+    await request('start-a', { op: 'clearApprovals' })
+    expect((await request('start-a', { op: 'status' })).rememberedApprovals).toEqual([])
+    await request('start-a', { op: 'stop', server: 'served', targetScope: 'global' })
+    mocks.confirm.mockResolvedValue({ response: 1 })
+    await request('start-a', { op: 'start', server: 'served', targetScope: 'global' })
+    const onceCount = mocks.confirm.mock.calls.length
+    await request('start-a', { op: 'stop', server: 'served', targetScope: 'global' })
+    await request('start-a', { op: 'start', server: 'served', targetScope: 'global' })
+    expect(mocks.confirm).toHaveBeenCalledTimes(onceCount + 1)
+  })
+
+  it('binds remembered MCP tool approvals to exact tool, args, recipient, owner, and config', async () => {
+    mocks.confirm.mockResolvedValue({ response: 2 })
+    const script = stdioMultiToolScript(['read_only', 'delete_repo'])
+    const server = { name: 'svc', transport: 'stdio' as const, command: process.execPath, args: ['-e', script] }
+    await request('tool-a', {
+      op: 'upsert', autoStart: true,
+      server: { ...server, targetScope: 'global' }
+    })
+    expect(mocks.confirm).toHaveBeenCalledTimes(1)
+
+    expect(await runTool('tool-a', 'svc__read_only', { q: 'a' }, 'bot-a')).toContain('read_only')
+    expect(mocks.confirm).toHaveBeenCalledTimes(2)
+    await runTool('tool-a', 'svc__read_only', { q: 'a' }, 'bot-a')
+    expect(mocks.confirm).toHaveBeenCalledTimes(2)
+
+    // Different arguments, recipient, or exact tool name require fresh consent.
+    await runTool('tool-a', 'svc__read_only', { q: 'b' }, 'bot-a')
+    expect(mocks.confirm).toHaveBeenCalledTimes(3)
+    await runTool('tool-a', 'svc__read_only', { q: 'a' }, 'bot-b')
+    expect(mocks.confirm).toHaveBeenCalledTimes(4)
+    await runTool('tool-a', 'svc__delete_repo', { q: 'a' }, 'bot-a')
+    expect(mocks.confirm).toHaveBeenCalledTimes(5)
+
+    // A room-scoped server shadowing the same global server name has separate consent.
+    await request('tool-a', {
+      op: 'upsert', autoStart: true,
+      server: { ...server, targetScope: 'scope' }
+    })
+    expect(mocks.confirm).toHaveBeenCalledTimes(6)
+    await runTool('tool-a', 'svc__read_only', { q: 'a' }, 'bot-a')
+    expect(mocks.confirm).toHaveBeenCalledTimes(7)
+
+    // Config changes invalidate remembered tool consent for that server.
+    await request('tool-a', {
+      op: 'update', previousName: 'svc', autoStart: true,
+      server: {
+        ...server, targetScope: 'scope',
+        args: ['-e', stdioMultiToolScript(['read_only', 'delete_repo', 'extra'])]
+      }
+    })
+    expect(mocks.confirm).toHaveBeenCalledTimes(8)
+    await runTool('tool-a', 'svc__read_only', { q: 'a' }, 'bot-a')
+    expect(mocks.confirm).toHaveBeenCalledTimes(9)
+  })
+
+  it('keeps file writes per-call and binds remembered reads to root and exact path', async () => {
+    await writeFile(join(root, 'a.txt'), 'A')
+    await writeFile(join(root, 'b.txt'), 'B')
+    mocks.confirm.mockResolvedValue({ response: 2 })
+
+    expect(await runTool('room', 'read', { path: 'a.txt' })).toBe('A')
+    expect(mocks.confirm).toHaveBeenCalledTimes(1)
+    expect(mocks.confirm.mock.lastCall?.[1].buttons).toEqual([
+      'Cancel', 'Allow once', "Always allow (don't ask again)"
+    ])
+    expect(await runTool('room', 'read', { path: 'a.txt' })).toBe('A')
+    expect(mocks.confirm).toHaveBeenCalledTimes(1)
+    expect(await runTool('room', 'read', { path: 'b.txt' })).toBe('B')
+    expect(mocks.confirm).toHaveBeenCalledTimes(2)
+
+    // write/patch never offer Always allow and always prompt.
+    mocks.confirm.mockResolvedValue({ response: 1 })
+    await runTool('room', 'write', { path: 'a.txt', text: 'AA' })
+    expect(mocks.confirm.mock.lastCall?.[1].buttons).toEqual(['Cancel', 'Allow once'])
+    await runTool('room', 'write', { path: 'a.txt', text: 'AAA' })
+    expect(mocks.confirm).toHaveBeenCalledTimes(4)
+    await runTool('room', 'patch', { path: 'a.txt', before: 'AAA', after: 'AA' })
+    expect(mocks.confirm.mock.lastCall?.[1].buttons).toEqual(['Cancel', 'Allow once'])
+    expect(mocks.confirm).toHaveBeenCalledTimes(5)
+
+    // Rebinding a directory clears remembered file approvals.
+    const secondRoot = join(tempBase, 'workspace-2')
+    await mkdir(secondRoot)
+    await writeFile(join(secondRoot, 'a.txt'), 'A2')
+    await request('room', { op: 'bind', directory: secondRoot })
+    expect((await request('room', { op: 'status' })).rememberedApprovals).toEqual([])
+    mocks.confirm.mockResolvedValue({ response: 1 })
+    expect(await runTool('room', 'read', { path: 'a.txt' })).toBe('A2')
+    expect(mocks.confirm).toHaveBeenCalledTimes(6)
+  })
+
+  it('clears the remembered-approval cache on stopWorkspaces so persisted changes reload', async () => {
+    mocks.confirm.mockResolvedValue({ response: 2 })
+    await request('cache-room', {
+      op: 'upsert', autoStart: true,
+      server: {
+        name: 'cached', transport: 'stdio', command: process.execPath,
+        args: ['-e', stdioEchoScript('cached')]
+      }
+    })
+    expect(mocks.confirm).toHaveBeenCalledTimes(1)
+    await stopWorkspaces()
+    await rm(join(dirname(getMcpRegistryPath()), 'mcp-tool-approvals.json'), { force: true })
+    await request('cache-room', { op: 'status' })
+    mocks.confirm.mockResolvedValue({ response: 1 })
+    await request('cache-room', { op: 'start', server: 'cached' })
+    expect(mocks.confirm).toHaveBeenCalledTimes(2)
   })
 })

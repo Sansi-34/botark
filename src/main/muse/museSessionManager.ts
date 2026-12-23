@@ -1,5 +1,5 @@
 import { nativeDisplayCopy } from '../nativeDisplayCopy'
-import { BrowserWindow, Notification, dialog, session as electronSession, shell, type WebContents } from 'electron'
+import { BrowserWindow, dialog, session as electronSession, shell, type WebContents } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -27,10 +27,12 @@ import {
   MuseGatewayError,
   MuseNativeRegistry,
   museTransportMode,
+  nodeIdFor,
   streamChat,
   createMuseTurnDeadline,
   isMuseStop,
   museEventSessionId,
+  MUSE_CHAT_CAPABILITIES,
   MUSE_STREAM_STOPPED,
   MUSE_STREAM_SUPERSEDED,
   selectOptionWidget,
@@ -39,7 +41,6 @@ import {
   parseRichWidgets,
   parseMediaParts,
   parseHistoryTranscript,
-  transcriptText,
   unwrapMuseResult,
   type MuseChatEvent,
   type MuseNativeClient,
@@ -60,6 +61,7 @@ import { applyProxyToPartition, releaseProxyPoolAccount } from './accountProxy'
 import { abortable } from '../muse-native/lifecycle'
 import type { SubscriptionHandle } from '../muse-native/gateway'
 import { historyAssistantsAfterTurn } from '../muse-native/chat'
+import { applyMuseTextReplace, assistantMessageId, assistantTextFromPayload, chatParentMessageId, mergeMonotonic } from '../muse-native/chatExtractors'
 import {
   cleanMuseChromeUserAgent,
   hasNonEmptyHatchSession,
@@ -221,6 +223,7 @@ interface AccountSession {
   quota?: MuseQuotaSnapshot
   quotaTimer?: ReturnType<typeof setInterval>
   quotaRead?: Promise<MuseQuotaSnapshot>
+  quotaReadChunkHead?: string
   subscriptions: Map<InspectorSubscription, InspectorWatch>
   approvalSnapshots: MuseApprovalSnapshots
   approvalVersion: number
@@ -228,6 +231,8 @@ interface AccountSession {
   hookInstall?: Promise<void>
   chatWatch?: { client: MuseNativeClient; dispose: () => void }
   watchTexts: Map<string, string>
+  /** Last native-web-UI user prompt per session_id, used to keep 1-on-1 replies out of spontaneous forwarding. */
+  externalUserTurnAt: Map<string, number>
   /** Currently selected/active chat session_id for spontaneous watch filtering. */
   activeSessionId?: string
   roomSessions: Set<string>
@@ -384,7 +389,8 @@ export class MuseSessionManager {
           approvalSnapshots: new MuseApprovalSnapshots(),
           approvalVersion: 0,
           roomSessions: new Set(),
-          watchTexts: new Map()
+          watchTexts: new Map(),
+          externalUserTurnAt: new Map()
         }
         this.sessions.set(accountId, next)
         this.startPolling(accountId)
@@ -822,35 +828,12 @@ export class MuseSessionManager {
   }
 
 
-  /** Desktop toast when the main window is blurred (approvals / new reply). Never auto-approves. */
-  private maybeNotify(title: string, body: string): void {
-    try {
-      if (this.window.isDestroyed() || this.window.isFocused()) return
-      if (!Notification.isSupported()) return
-      const n = new Notification({ title, body: body.slice(0, 180), silent: false })
-      n.on('click', () => {
-        if (!this.window.isDestroyed()) {
-          this.window.show()
-          this.window.focus()
-        }
-      })
-      n.show()
-    } catch (error) {
-      console.warn('[muse] notify', error instanceof Error ? error.message : error)
-    }
-  }
-
   /** Pull Sentinel approvals and share one versioned snapshot with the renderer. */
   async refreshApprovals(accountId: string): Promise<void> {
     const session = this.sessions.get(accountId)
     if (!session || (!this.nativeReady(accountId) && session.status.hook !== 'sendRequest')) return
-    const prevCount = session.status.pendingApprovals
     try {
-      const { pending, approvalVersion } = await this.loadApprovals(session)
-      if (pending.length > prevCount && this.sessions.get(accountId) === session && session.approvalVersion === approvalVersion) {
-        const first = pending[0]
-        this.maybeNotify(nativeDisplayCopy("Muse 需要确认", "Muse needs confirmation"), String(first?.['detail'] || first?.['host'] || first?.['title'] || nativeDisplayCopy("权限请求", "Permission request")))
-      }
+      await this.loadApprovals(session)
     } catch (error) {
       console.warn('[muse] refreshApprovals', error instanceof Error ? error.message : error)
     }
@@ -969,26 +952,32 @@ export class MuseSessionManager {
     if (!conversationId || conversationId === 'muse' || conversationId.startsWith('room-turn-')) return
     const eventSessionId = museEventSessionId(p)
     if (!session.activeSessionId || eventSessionId !== session.activeSessionId || session.roomSessions.has(eventSessionId)) return
-    const id = typeof p['message_id'] === 'string' ? (p['message_id'] as string) : ''
+    if (e.name === 'message.user') {
+      session.externalUserTurnAt.set(eventSessionId, Date.now())
+      if (session.externalUserTurnAt.size > 64) {
+        session.externalUserTurnAt.delete(session.externalUserTurnAt.keys().next().value!)
+      }
+      return
+    }
+    const id = assistantMessageId(p)
     if (!id) return
     const watched =
       e.name === 'message.assistant' ||
       e.name === 'delta.message_start' ||
       e.name === 'delta.text_append' ||
+      e.name === 'delta.text_replace' ||
       e.name === 'delta.message_done' ||
       e.name === 'delta.presentation' ||
       e.name === 'delta.placeholder' ||
       e.name === 'delta.tool_done' ||
       e.name === 'tool_call.completed'
     if (!watched) return
+    const lastExternalUserAt = session.externalUserTurnAt.get(eventSessionId) ?? 0
+    const spontaneous = !chatParentMessageId(p) && Date.now() - lastExternalUserAt > 10 * 60_000
     const widgets = parseOptionWidgets(p)
     const richWidgets = parseRichWidgets(p)
     const media = parseMediaParts(p)
-    const display =
-      transcriptText(p) ||
-      (typeof p['display_text'] === 'string' && p['display_text']) ||
-      (typeof p['content'] === 'string' && p['content']) ||
-      ''
+    const display = assistantTextFromPayload(p)
     if (e.name === 'delta.tool_done' || e.name === 'tool_call.completed') {
       if (!media.length && !widgets.length && !richWidgets.length) return
       const body = session.watchTexts.get(id) || ''
@@ -1000,6 +989,7 @@ export class MuseSessionManager {
         messageId: `muse_native_${id}`,
         text: body,
         done: false,
+        ...(spontaneous ? { spontaneous: true } : {}),
         widgets: widgets.length ? widgets : undefined,
         richWidgets: richWidgets.length ? richWidgets : undefined,
         media: media.length ? media : undefined
@@ -1017,16 +1007,19 @@ export class MuseSessionManager {
         messageId: `muse_native_${id}`,
         text: placeholder,
         done: false,
+        ...(spontaneous ? { spontaneous: true } : {}),
         widgets: widgets.length ? widgets : undefined,
         richWidgets: richWidgets.length ? richWidgets : undefined,
         media: media.length ? media : undefined
       })
       return
     }
-    if (e.name === 'delta.text_append') {
+    if (e.name === 'delta.text_append' || e.name === 'delta.text_replace') {
       const chunk = typeof p['text'] === 'string' ? (p['text'] as string) : ''
-      if (!chunk) return
-      const next = (session.watchTexts.get(id) ?? '') + chunk
+      if (!chunk && e.name === 'delta.text_append') return
+      const prev = session.watchTexts.get(id) ?? ''
+      const next = e.name === 'delta.text_replace' ? applyMuseTextReplace(prev, p) : prev + chunk
+      if (!next && !prev) return
       session.watchTexts.set(id, next)
       this.emit({
         type: 'stream',
@@ -1036,6 +1029,7 @@ export class MuseSessionManager {
         messageId: `muse_native_${id}`,
         text: next,
         done: false,
+        ...(spontaneous ? { spontaneous: true } : {}),
         widgets: widgets.length ? widgets : undefined,
         richWidgets: richWidgets.length ? richWidgets : undefined,
         media: media.length ? media : undefined
@@ -1043,7 +1037,7 @@ export class MuseSessionManager {
       return
     }
     if (e.name === 'delta.presentation' || e.name === 'message.assistant' || e.name === 'delta.message_done') {
-      const body = display || session.watchTexts.get(id) || ''
+      const body = mergeMonotonic(session.watchTexts.get(id) ?? '', display)
       const isDone = e.name === 'message.assistant' || e.name === 'delta.message_done'
       if (isDone) session.watchTexts.delete(id)
       if (!body && !widgets.length && !richWidgets.length && !media.length) return
@@ -1055,6 +1049,7 @@ export class MuseSessionManager {
         messageId: `muse_native_${id}`,
         text: body,
         done: isDone,
+        ...(spontaneous ? { spontaneous: true } : {}),
         widgets: widgets.length ? widgets : undefined,
         richWidgets: richWidgets.length ? richWidgets : undefined,
         media: media.length ? media : undefined
@@ -1243,7 +1238,6 @@ export class MuseSessionManager {
         text: update.text, done: update.done, widgets: this.mapStreamWidgets(update.widgets),
         richWidgets: update.richWidgets, tools: update.tools, media: update.media
       })
-      if (update.done && update.text.trim()) this.maybeNotify('Muse', update.text.trim().slice(0, 120))
     }, { deadline: signal, settleMs: 1500 })
     return { ...result.ack, session_id: result.sessionId, text: result.text, assistant_message_id: lastId }
   }
@@ -1409,6 +1403,7 @@ export class MuseSessionManager {
       session.hookInstall = undefined
       session.approvalRead = undefined
       session.quotaRead = undefined
+      session.quotaReadChunkHead = undefined
       session.status.ready = false
       session.status.phase = 'connecting'
       session.status.phaseDetail = undefined
@@ -1469,7 +1464,11 @@ export class MuseSessionManager {
           }
           if (nativeReady) return this.nativeChatStream(client, turn, signal, body)
         }
-        const legacy = { node_id: accountId, capabilities: {}, ...body }
+        const legacy = {
+          node_id: nodeIdFor(accountId),
+          capabilities: MUSE_CHAT_CAPABILITIES,
+          ...body
+        }
         return this.chatStreamAndCollect(accountId, legacy, turn, signal)
       })
     }
@@ -1769,11 +1768,18 @@ export class MuseSessionManager {
 
   async refreshQuota(accountId: string): Promise<MuseQuotaSnapshot> {
     const session = this.sessions.get(accountId)
-    if (session?.quotaRead) return session.quotaRead
+    const chunkHead = this.recentChunks.get(accountId)?.[0]
+    if (session?.quotaRead && session.quotaReadChunkHead === chunkHead) return session.quotaRead
     const request = this.runQuotaRefresh(accountId).finally(() => {
-      if (session?.quotaRead === request) session.quotaRead = undefined
+      if (session?.quotaRead === request) {
+        session.quotaRead = undefined
+        session.quotaReadChunkHead = undefined
+      }
     })
-    if (session) session.quotaRead = request
+    if (session) {
+      session.quotaRead = request
+      session.quotaReadChunkHead = chunkHead
+    }
     return request
   }
 

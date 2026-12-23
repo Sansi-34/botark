@@ -81,6 +81,22 @@ export const PLATFORM_INSPECTORS: Record<PlatformId, PlatformInspectorSpec> = {
     supportsQuickNewConversation: true,
     tabs: [{ id: 'overview', label: 'Overview' }]
   },
+  qwen: {
+    platformId: 'qwen',
+    displayName: 'Qwen (API Key)',
+    protocolLabel: 'DashScope · compatible-mode chat/completions',
+    supportsWebSession: false,
+    supportsQuickNewConversation: true,
+    tabs: [{ id: 'overview', label: 'Overview' }]
+  },
+  doubao: {
+    platformId: 'doubao',
+    displayName: 'Doubao (API Key)',
+    protocolLabel: 'Volcengine Ark · chat/completions',
+    supportsWebSession: false,
+    supportsQuickNewConversation: true,
+    tabs: [{ id: 'overview', label: 'Overview' }]
+  },
   'gemini-web': {
     platformId: 'gemini-web',
     displayName: 'Gemini Web',
@@ -141,6 +157,14 @@ export const PLATFORM_INSPECTORS: Record<PlatformId, PlatformInspectorSpec> = {
     platformId: 'orca',
     displayName: 'Orca',
     protocolLabel: 'orca CLI · local / paired host',
+    supportsWebSession: false,
+    supportsQuickNewConversation: false,
+    tabs: [{ id: 'overview', label: 'Overview' }]
+  },
+  today: {
+    platformId: 'today',
+    displayName: 'Today',
+    protocolLabel: 'Today API · /v1/messages',
     supportsWebSession: false,
     supportsQuickNewConversation: false,
     tabs: [{ id: 'overview', label: 'Overview' }]

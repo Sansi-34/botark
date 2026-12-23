@@ -1,5 +1,6 @@
 import type { PersistStorage } from 'zustand/middleware'
 import type { CollabRoom, RoomMessage } from './model'
+import { compactRoomMemory, MAX_MEMORY_MAX_CHARS, type RoomMemory } from './roomMemory'
 
 interface StorageLike {
   readonly length?: number
@@ -20,18 +21,49 @@ interface WrittenRoomShard {
   messages: RoomMessage[]
   /** Number of persisted messages, mirrored in the envelope manifest. */
   count: number
+  /** Number of leading messages dropped by quota compaction (used to rebase cursors). */
+  trimmed?: number
+}
+
+/**
+ * Adjusts `members[].cursor` and `memory.coveredCount` after `trimmedCount`
+ * leading messages are dropped from a room's transcript shard so persisted
+ * cursors keep pointing at the same logical unseen messages.
+ */
+export function rebaseRoomAfterFrontTrim(room: CollabRoom, trimmedCount: number, retainedCount?: number): CollabRoom {
+  if (trimmedCount <= 0) return room
+  const members = Array.isArray(room.members)
+    ? room.members.map((m) => {
+        if (!m || typeof m !== 'object') return m
+        const raw = typeof m.cursor === 'number' && Number.isFinite(m.cursor) ? m.cursor : 0
+        const rebased = Math.max(0, raw - trimmedCount)
+        const cursor = retainedCount !== undefined ? Math.min(rebased, retainedCount) : rebased
+        return cursor === m.cursor ? m : { ...m, cursor }
+      })
+    : room.members
+  const memory = room.memory && typeof room.memory === 'object'
+    ? {
+        ...room.memory,
+        coveredCount: Math.min(
+          retainedCount ?? Number.MAX_SAFE_INTEGER,
+          Math.max(0, (typeof room.memory.coveredCount === 'number' && Number.isFinite(room.memory.coveredCount) ? room.memory.coveredCount : 0) - trimmedCount)
+        )
+      }
+    : room.memory
+  return { ...room, members, ...(memory ? { memory } : {}) }
 }
 
 const QUOTA_FALLBACK_BYTES = 4 * 1024 * 1024
 const OMITTED_BODY = '[Message body omitted from local history]'
 
 const ROOM_COMPACTION_LIMITS = [
-  { count: Infinity, text: 64 * 1024, bytes: QUOTA_FALLBACK_BYTES },
-  { count: 200, text: 16 * 1024, bytes: QUOTA_FALLBACK_BYTES },
-  { count: 60, text: 4 * 1024, bytes: QUOTA_FALLBACK_BYTES / 2 },
-  { count: 20, text: 1024, bytes: QUOTA_FALLBACK_BYTES / 4 },
-  { count: 5, text: 256, bytes: 256 * 1024 },
-  { count: 0, text: 0, bytes: 64 * 1024 }
+  { count: Infinity, text: 64 * 1024, bytes: QUOTA_FALLBACK_BYTES, memory: MAX_MEMORY_MAX_CHARS },
+  { count: 200, text: 16 * 1024, bytes: QUOTA_FALLBACK_BYTES, memory: 12_000 },
+  { count: 60, text: 4 * 1024, bytes: QUOTA_FALLBACK_BYTES / 2, memory: 6_000 },
+  { count: 20, text: 1024, bytes: QUOTA_FALLBACK_BYTES / 4, memory: 3_000 },
+  { count: 5, text: 256, bytes: 256 * 1024, memory: 1_500 },
+  { count: 0, text: 0, bytes: 64 * 1024, memory: 512 },
+  { count: 0, text: 0, bytes: 64 * 1024, memory: 0 }
 ]
 
 type CompactionLimit = (typeof ROOM_COMPACTION_LIMITS)[number]
@@ -58,6 +90,13 @@ function compactRoomMessage(message: RoomMessage, limit: CompactionLimit): RoomM
   return {
     ...message,
     text: rawText.length > limit.text ? `${OMITTED_BODY}\n${rawText.slice(0, limit.text)}` : rawText,
+    // References count toward the shard budget too: a brief can carry up to
+    // 12 x 100K chars of attachments, which otherwise blew past every tier's
+    // byte budget and dropped the whole transcript to the count: 0 tier.
+    references: message.references?.map((ref) => ({
+      ...ref,
+      text: ref.text.length > limit.text ? `${OMITTED_BODY}\n${ref.text.slice(0, limit.text)}` : ref.text
+    })),
     media: message.media?.filter((part) => !/^data:/i.test(part.path))
   }
 }
@@ -67,6 +106,7 @@ function createRoomSerializer() {
   const compactedMessageJson = new WeakMap<RoomMessage, string[]>()
   const messagesJson = new WeakMap<RoomMessage[], string>()
   const sliceJson = new WeakMap<object, string>()
+  const compactedMemoryJson = new WeakMap<RoomMemory, Map<number, string | undefined>>()
 
   const serializeMessage = (message: RoomMessage): string => {
     if (message !== null && typeof message === 'object') {
@@ -119,8 +159,22 @@ function createRoomSerializer() {
     }
   }
 
+  const serializeMemorySlice = (raw: unknown, memoryCap: number): string | undefined => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return serializeSlice(raw)
+    if (memoryCap >= MAX_MEMORY_MAX_CHARS) return serializeSlice(raw)
+    if (memoryCap <= 0) return undefined
+    const memory = raw as RoomMemory
+    let byCap = compactedMemoryJson.get(memory)
+    if (byCap?.has(memoryCap)) return byCap.get(memoryCap)
+    const compacted = compactRoomMemory(memory, memoryCap)
+    const json = JSON.stringify(compacted)
+    if (!byCap) compactedMemoryJson.set(memory, (byCap = new Map()))
+    byCap.set(memoryCap, json)
+    return json
+  }
+
   /** Room metadata with `messages` emptied; message bodies live in `${name}:room:${id}`. */
-  const serializeRoomStub = (room: CollabRoom): string => {
+  const serializeRoomStub = (room: CollabRoom, memoryCap = MAX_MEMORY_MAX_CHARS): string => {
     const parts: string[] = []
     let hasMessages = false
     const record = room as unknown as Record<string, unknown>
@@ -128,6 +182,11 @@ function createRoomSerializer() {
       if (key === 'messages') {
         hasMessages = true
         parts.push('"messages":[]')
+        continue
+      }
+      if (key === 'memory') {
+        const encodedMemory = serializeMemorySlice(record[key], memoryCap)
+        if (encodedMemory !== undefined) parts.push(`"memory":${encodedMemory}`)
         continue
       }
       const encoded = serializeSlice(record[key])
@@ -271,13 +330,13 @@ export function createShardedRoomStorage(opts: {
       if (compacted.count === 0) {
         try { store.removeItem(key) } catch { /* best effort */ }
         shardTierByRoom.set(room.id, tier)
-        return { room, messages, count: 0 }
+        return { room, messages, count: 0, trimmed: messages.length }
       }
       if (tier < serializer.compactionTiers - 1 && compacted.json.length * 2 > compacted.bytes) continue
       try {
         store.setItem(key, compacted.json)
         shardTierByRoom.set(room.id, tier)
-        return { room, messages, count: compacted.count }
+        return { room, messages, count: compacted.count, trimmed: messages.length - compacted.count }
       } catch (error) {
         if (!isQuotaError(error)) throw error
       }
@@ -294,84 +353,119 @@ export function createShardedRoomStorage(opts: {
       return { room, sharded, inline: sharded ? undefined : JSON.stringify(room) }
     })
     const nextShards = new Map<string, WrittenRoomShard>()
-
-    // Phase 1: write dirty room shards before publishing the manifest envelope.
-    let needsGlobalCompaction = false
-    for (const entry of entries) {
-      if (!entry.sharded) continue
-      const { room } = entry
-      const messages = Array.isArray(room.messages) ? room.messages : []
-      const prev = writtenShards.get(room.id)
-      if (prev && prev.room === room) {
-        nextShards.set(room.id, prev)
-        continue
+    const backup = new Map<string, string | null>()
+    const recordBackup = (key: string) => {
+      if (!backup.has(key)) backup.set(key, store.getItem(key))
+    }
+    const txStore: StorageLike = {
+      get length() { return store.length },
+      key: (index) => store.key?.(index) ?? null,
+      getItem: (key) => store.getItem(key),
+      setItem: (key, value) => {
+        recordBackup(key)
+        store.setItem(key, value)
+      },
+      removeItem: (key) => {
+        recordBackup(key)
+        store.removeItem(key)
       }
-      if (prev && prev.messages === messages) {
-        nextShards.set(room.id, { room, messages, count: prev.count })
-        continue
-      }
-      try {
-        nextShards.set(room.id, writeRoomShard(store, room, messages, shardTierByRoom.get(room.id) ?? 0))
-      } catch (error) {
-        if (!isQuotaError(error)) throw error
-        needsGlobalCompaction = true
-        break
+    }
+    const rollback = () => {
+      for (const [key, prev] of [...backup.entries()].reverse()) {
+        try {
+          if (prev === null || prev === undefined) store.removeItem(key)
+          else store.setItem(key, prev)
+        } catch { /* best effort */ }
       }
     }
 
-    const encodeAndWriteEnvelope = (shards: Map<string, WrittenRoomShard>, globalTier = 0): void => {
-      const manifest: Record<string, number> = {}
-      const stubJson: string[] = []
+    try {
+      // Phase 1: write dirty room shards before publishing the manifest envelope.
+      let needsGlobalCompaction = false
       for (const entry of entries) {
-        if (!entry.sharded) {
-          stubJson.push(entry.inline ?? 'null')
+        if (!entry.sharded) continue
+        const { room } = entry
+        const messages = Array.isArray(room.messages) ? room.messages : []
+        const prev = writtenShards.get(room.id)
+        if (prev && prev.room === room) {
+          nextShards.set(room.id, prev)
           continue
         }
-        const shard = shards.get(entry.room.id)
-        if (shard && shard.count > 0) manifest[entry.room.id] = shard.count
-        stubJson.push(serializer.serializeRoomStub(entry.room))
-      }
-      const envelopeJson = serializer.serializeEnvelope(value, stubJson, manifest)
-      if (envelopeJson === lastEnvelopeJson && globalTier === 0) return
-      store.setItem(name, envelopeJson)
-      lastEnvelopeJson = envelopeJson
-    }
-
-    if (!needsGlobalCompaction) {
-      try {
-        encodeAndWriteEnvelope(nextShards)
-      } catch (error) {
-        if (!isQuotaError(error)) throw error
-        needsGlobalCompaction = true
-      }
-    }
-
-    if (needsGlobalCompaction) {
-      // Origin-wide quota pressure: shrink every room's transcript shard together.
-      let committed = false
-      for (let tier = 1; tier < serializer.compactionTiers && !committed; tier++) {
+        if (prev && prev.messages === messages) {
+          nextShards.set(room.id, { room, messages, count: prev.count })
+          continue
+        }
         try {
-          const rewritten = new Map<string, WrittenRoomShard>()
-          for (const entry of entries) {
-            if (!entry.sharded) continue
-            const messages = Array.isArray(entry.room.messages) ? entry.room.messages : []
-            rewritten.set(entry.room.id, writeRoomShard(store, entry.room, messages, tier))
-          }
-          for (const key of listShardKeys(store)) {
-            const roomId = shardRoomId(key)
-            if (!rewritten.get(roomId)?.count) {
-              try { store.removeItem(key) } catch { /* best effort */ }
-            }
-          }
-          encodeAndWriteEnvelope(rewritten, tier)
-          nextShards.clear()
-          for (const [roomId, shard] of rewritten) nextShards.set(roomId, shard)
-          committed = true
+          nextShards.set(room.id, writeRoomShard(txStore, room, messages, shardTierByRoom.get(room.id) ?? 0))
         } catch (error) {
           if (!isQuotaError(error)) throw error
+          needsGlobalCompaction = true
+          break
         }
       }
-      if (!committed) throw new DOMException('Storage is full', 'QuotaExceededError')
+
+      const encodeAndWriteEnvelope = (shards: Map<string, WrittenRoomShard>, globalTier = 0): void => {
+        const memoryCap = ROOM_COMPACTION_LIMITS[globalTier]?.memory ?? MAX_MEMORY_MAX_CHARS
+        const manifest: Record<string, number> = {}
+        const stubJson: string[] = []
+        for (const entry of entries) {
+          if (!entry.sharded) {
+            stubJson.push(entry.inline ?? 'null')
+            continue
+          }
+          const shard = shards.get(entry.room.id)
+          if (shard && shard.count > 0) manifest[entry.room.id] = shard.count
+          const stubRoom = shard && (shard.trimmed ?? 0) > 0
+            ? rebaseRoomAfterFrontTrim(entry.room, shard.trimmed!, shard.count)
+            : entry.room
+          stubJson.push(serializer.serializeRoomStub(stubRoom, memoryCap))
+        }
+        const envelopeJson = serializer.serializeEnvelope(value, stubJson, manifest)
+        if (envelopeJson === lastEnvelopeJson && globalTier === 0) return
+        txStore.setItem(name, envelopeJson)
+        lastEnvelopeJson = envelopeJson
+      }
+
+      if (!needsGlobalCompaction) {
+        try {
+          encodeAndWriteEnvelope(nextShards)
+        } catch (error) {
+          if (!isQuotaError(error)) throw error
+          needsGlobalCompaction = true
+        }
+      }
+
+      if (needsGlobalCompaction) {
+        // Origin-wide quota pressure: shrink every room's transcript shard and stub memory together.
+        let committed = false
+        for (let tier = 1; tier < serializer.compactionTiers && !committed; tier++) {
+          try {
+            const rewritten = new Map<string, WrittenRoomShard>()
+            for (const entry of entries) {
+              if (!entry.sharded) continue
+              const messages = Array.isArray(entry.room.messages) ? entry.room.messages : []
+              rewritten.set(entry.room.id, writeRoomShard(txStore, entry.room, messages, tier))
+            }
+            for (const key of listShardKeys(txStore)) {
+              const roomId = shardRoomId(key)
+              if (!rewritten.get(roomId)?.count) {
+                try { txStore.removeItem(key) } catch { /* best effort */ }
+              }
+            }
+            encodeAndWriteEnvelope(rewritten, tier)
+            nextShards.clear()
+            for (const [roomId, shard] of rewritten) nextShards.set(roomId, shard)
+            committed = true
+          } catch (error) {
+            if (!isQuotaError(error)) throw error
+          }
+        }
+        if (!committed) throw new DOMException('Storage is full', 'QuotaExceededError')
+      }
+    } catch (error) {
+      rollback()
+      shardTierByRoom.clear()
+      throw error
     }
 
     // Phase 2: prune shards for deleted or emptied rooms (and any orphans on first flush).
@@ -446,9 +540,23 @@ export function createShardedRoomStorage(opts: {
           if (shardRaw) {
             const shard = JSON.parse(shardRaw) as unknown
             if (Array.isArray(shard)) {
-              const nextRoom = { ...room, messages: shard as RoomMessage[] }
-              restoredShards.set(room.id, shard.length)
-              writtenShards.set(room.id, { room: nextRoom, messages: shard as RoomMessage[], count: shard.length })
+              const messages = shard as RoomMessage[]
+              const covered = typeof room.memory?.coveredCount === 'number' && Number.isFinite(room.memory.coveredCount)
+                ? room.memory.coveredCount
+                : undefined
+              const maxCursor = Array.isArray(room.members)
+                ? Math.max(0, ...room.members.map((m) => (typeof m?.cursor === 'number' && Number.isFinite(m.cursor) ? m.cursor : 0)))
+                : 0
+              const legacyTrimmed = covered !== undefined && covered > messages.length
+                ? covered - messages.length
+                : covered === undefined && maxCursor > messages.length
+                  ? maxCursor - messages.length
+                  : 0
+              const nextRoom = legacyTrimmed > 0
+                ? rebaseRoomAfterFrontTrim({ ...room, messages }, legacyTrimmed, messages.length)
+                : { ...room, messages }
+              restoredShards.set(room.id, messages.length)
+              writtenShards.set(room.id, { room: nextRoom, messages, count: messages.length })
               return nextRoom
             }
           }

@@ -98,7 +98,7 @@ struct ChatView: View {
     private func studioCanvas(for bot: SyncedBot) -> some View {
         let isTyping = store.typingByBotId[bot.id] == true
         let canSend = store.canSend(to: bot)
-        let canAttach = store.connectionState.isBridgeConnected
+        let canAttach = store.canAttachPhotos
 
         return VStack(spacing: 0) {
             // Custom minimal studio header
@@ -449,8 +449,13 @@ struct ChatView: View {
     }
 
     private func shortTransportLabel(for bot: SyncedBot) -> String {
-        if case .connected(let host, _) = store.connectionState {
+        switch store.connectionState {
+        case .connected(let host, _):
             return String.localizedStringWithFormat(String(localized: "%@ · Desktop Bridge"), host)
+        case .syncing(let host, _):
+            return String.localizedStringWithFormat(String(localized: "%@ · Syncing"), host)
+        default:
+            break
         }
         if store.directCredential(for: bot) != nil {
             return String(localized: "Direct Hermes Connection")

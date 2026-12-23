@@ -13,6 +13,12 @@ import { ArtifactsGallery } from './ArtifactsGallery'
 import { NeedsYouCard } from './NeedsYouCard'
 import { WorkingNowCard } from './WorkingNowCard'
 import { useWorkspaceApprovals } from './useWorkspaceApprovals'
+import { ScheduledPromptsCard } from '@/components/schedules/ScheduledPromptsCard'
+import { LiveRunsPanel } from '@/components/workspace/LiveRunsPanel'
+import { QuotaOverviewStrip } from '@/components/workspace/QuotaOverviewStrip'
+import { collectWorkspaceDecisionItems, WorkspaceDecisionInbox } from '@/components/workspace/DecisionInbox'
+import { WorkspaceRoomsCard } from './WorkspaceRoomsCard'
+import { useNormalizedQuotas, useQuotaSnapshots } from '@/components/workspace/quotaSnapshotStore'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import { useRooms } from '@/rooms/roomStore'
@@ -30,6 +36,7 @@ import {
   type WorkingItem
 } from '@/workspace/canvasModel'
 import type { BotAccount } from '@/types'
+import type { DecisionItem } from '@/workspace/decisionsModel'
 import {
   buildBriefTargets,
   canSubmitBrief,
@@ -228,7 +235,8 @@ function AccountsHealthCard({ accounts, workingCount }: { accounts: Record<strin
 export function WorkspaceCanvas() {
   useDesktopLocale()
   const locale = usePrefsStore((s) => s.locale)
-  const [lens, setLens] = useState<CanvasLens>('overview')
+  const lens = useBotStore((s) => s.canvasLens)
+  const setLens = useBotStore((s) => s.setCanvasLens)
 
   const bots = useBotStore((s) => s.bots)
   const accounts = useBotStore((s) => s.accounts)
@@ -244,11 +252,31 @@ export function WorkspaceCanvas() {
   const liveReplies = useRooms((s) => s.liveReplies)
 
   const { approvals, decide, busyKey, error: approvalError } = useWorkspaceApprovals(true)
+  const accountList = useMemo(() => Object.values(accounts), [accounts])
+  useQuotaSnapshots(accountList, lens === 'overview')
+  const { list: quotaList, byAccount: quotaByAccount } = useNormalizedQuotas()
 
   const needsYou = useMemo(
     () => selectNeedsYou({ bots, accounts, messages, rooms, roomErrors, approvals }),
     [bots, accounts, messages, rooms, roomErrors, approvals]
   )
+  const [externalDecisions, setExternalDecisions] = useState<readonly DecisionItem[]>([])
+  const decisionItems = useMemo(() => {
+    const mapped = collectWorkspaceDecisionItems(approvals)
+    const byId = new Map<string, DecisionItem>()
+    for (const item of [...mapped, ...externalDecisions]) {
+      if (!byId.has(item.id)) byId.set(item.id, item)
+    }
+    return [...byId.values()]
+  }, [approvals, externalDecisions])
+  const nonApprovalNeedsYou = useMemo(() => {
+    const handledApprovalKeys = new Set(
+      decisionItems.map((item) => (item.approvalId ? `${item.accountId}:${item.approvalId}` : item.id))
+    )
+    return needsYou.filter(
+      (item) => item.kind !== 'approval' || !handledApprovalKeys.has(`${item.accountId}:${item.approval.id}`)
+    )
+  }, [needsYou, decisionItems])
   const working = useMemo(
     () =>
       selectWorkingNow({
@@ -335,13 +363,15 @@ export function WorkspaceCanvas() {
 
             <QuickBriefComposer />
 
+            <WorkspaceRoomsCard />
+
             <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
               <section className="flex min-w-0 flex-col gap-2.5">
                 <div className="flex items-center gap-2 px-0.5">
                   <ArkRelayOrbSvg className="size-4 text-status-attention-ink" />
                   <h3 className="text-[13.5px] font-semibold text-ink">{desktopCopy('待你处理', 'Needs you')}</h3>
                   <span className="rounded-full bg-sunken px-1.5 py-0.5 text-[11px] leading-3.5 font-medium text-ink-secondary tabular-nums">
-                    {summary.needsYouCount}
+                    {summary.needsYouCount + externalDecisions.filter((d) => d.status === 'pending').length}
                   </span>
                 </div>
                 {approvalError && (
@@ -349,7 +379,13 @@ export function WorkspaceCanvas() {
                     {desktopNotice(approvalError)}
                   </p>
                 )}
-                {needsYou.length === 0 ? (
+                <WorkspaceDecisionInbox
+                  approvals={approvals}
+                  onExternalItemsChange={setExternalDecisions}
+                  showHeader={false}
+                  hideWhenEmpty
+                />
+                {nonApprovalNeedsYou.length === 0 && decisionItems.length === 0 ? (
                   <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-line bg-surface/60 px-4 py-10 text-center">
                     <span className="grid size-10 place-items-center rounded-full bg-status-online/12 text-status-online-ink">
                       <Check className="size-5" aria-hidden />
@@ -362,9 +398,9 @@ export function WorkspaceCanvas() {
                       )}
                     </p>
                   </div>
-                ) : (
+                ) : nonApprovalNeedsYou.length > 0 ? (
                   <div className="flex flex-col gap-2.5">
-                    {needsYou.map((item) => (
+                    {nonApprovalNeedsYou.map((item) => (
                       <NeedsYouCard
                         key={item.id}
                         item={item}
@@ -375,10 +411,14 @@ export function WorkspaceCanvas() {
                       />
                     ))}
                   </div>
-                )}
+                ) : null}
               </section>
 
               <div className="flex min-w-0 flex-col gap-5">
+                <LiveRunsPanel approvals={approvals} quotas={quotaByAccount} />
+
+                <ScheduledPromptsCard />
+
                 <section className="flex min-w-0 flex-col gap-2.5">
                   <div className="flex items-center gap-2 px-0.5">
                     <span className="size-2 animate-pulse rounded-full bg-status-busy" />
@@ -409,6 +449,8 @@ export function WorkspaceCanvas() {
                     </div>
                   )}
                 </section>
+
+                <QuotaOverviewStrip quotas={quotaList} />
 
                 <AccountsHealthCard accounts={accounts} workingCount={summary.workingCount} />
               </div>

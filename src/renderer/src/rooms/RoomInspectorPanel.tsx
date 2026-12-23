@@ -1,4 +1,5 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { roomDisplayTitle } from './roomTitle'
 import { useEffect, useMemo, useState } from 'react'
 import { getPlatform } from '@adapters/platforms'
 import { adapterRegistry } from '@adapters/registry'
@@ -25,6 +26,8 @@ import { deriveRoomTasks } from '@/workspace/roomTasks'
 import { roomRecipient, type CollabRoom } from './model'
 import { RoomAvatarCluster } from './RoomAvatarCluster'
 import { collectOnlineBotIds, memberLiveStatusText } from './RoomGoalStrip'
+import { RoomAvatarEditorDialog } from './RoomAvatarEditorDialog'
+import { RoomMemorySection } from './RoomMemorySection'
 import { exportRoomMarkdownFile } from './roomExport'
 export { exportRoomMarkdownFile }
 import {
@@ -33,7 +36,10 @@ import {
   moveMemberToRoom,
   removeMember,
   renameRoom,
+  resetRoomAppearance,
   roomSlackDestination,
+  setRoomAvatar,
+  setRoomCharacter,
   updateRoomConfig,
   useRooms
 } from './roomStore'
@@ -55,6 +61,7 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
   const allRooms = useRooms((s) => s.rooms)
   const [tab, setTab] = useState<RoomTab>('overview')
   const [editing, setEditing] = useState(false)
+  const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [movingBotId, setMovingBotId] = useState<string | null>(null)
   const [targetRoomId, setTargetRoomId] = useState('')
@@ -99,11 +106,40 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
       <div className="min-h-0 flex-1 overflow-y-auto pb-5">
         {/* Quiet Room Hero */}
         <div className="flex items-center gap-3 px-4 pb-3">
-          <RoomAvatarCluster
-            members={room.members}
-            speakingName={speaker}
-            size="md"
-            ringClassName="ring-main"
+          <button
+            type="button"
+            onClick={() => setAvatarEditorOpen(true)}
+            aria-label={desktopCopy("群组外观", "Room appearance")}
+            title={desktopCopy("群组外观", "Room appearance")}
+            className="press-icon shrink-0 rounded-full"
+          >
+            <RoomAvatarCluster
+              members={room.members}
+              speakingName={speaker}
+              size="md"
+              ringClassName="ring-main"
+              seed={room.id}
+              avatar={room.avatar}
+              avatarShape={room.avatarShape}
+              avatarColor={room.avatarColor}
+            />
+          </button>
+          <RoomAvatarEditorDialog
+            open={avatarEditorOpen}
+            onOpenChange={setAvatarEditorOpen}
+            seed={room.id}
+            value={{ avatar: room.avatar, avatarShape: room.avatarShape, avatarColor: room.avatarColor }}
+            onChange={(next) => {
+              if (!next.avatar && !next.avatarShape && !next.avatarColor) {
+                resetRoomAppearance(room.id)
+                return
+              }
+              if (next.avatar) setRoomAvatar(room.id, next.avatar)
+              else {
+                setRoomAvatar(room.id, undefined)
+                setRoomCharacter(room.id, { shape: next.avatarShape, color: next.avatarColor })
+              }
+            }}
           />
           <div className="min-w-0 flex-1">
             {editing ? (
@@ -116,10 +152,26 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
               />
             ) : (
               <p className="truncate text-[15px] leading-5 font-semibold tracking-tight text-ink">
-                {room.title}
+                {roomDisplayTitle(room)}
               </p>
             )}
-            <p className="mt-0.5 text-[12px] text-ink-muted">{room.members.length}{desktopCopy(" 位成员", " Members")}</p>
+            <p className="mt-0.5 flex items-center gap-1.5 truncate text-[12px] text-ink-secondary">
+              <span
+                aria-hidden
+                className={cn(
+                  'size-1.5 shrink-0 rounded-full',
+                  speaker ? 'animate-pulse bg-accent-600' : room.finalId ? 'bg-status-online' : 'bg-ink-muted/40'
+                )}
+              />
+              <span className="shrink-0">
+                {speaker
+                  ? `@${speaker} ${desktopCopy("正在回复…", "Replying…")}`
+                  : room.finalId
+                    ? desktopCopy("已定稿", "Finalized")
+                    : desktopCopy("协作群聊", "Group chat")}
+              </span>
+              <span className="truncate text-ink-muted">· {room.members.length}{desktopCopy(" 位成员", " Members")}</span>
+            </p>
           </div>
           <IconButton label={desktopCopy("重命名", "Rename")} className="shrink-0" onClick={() => setEditing(true)}>
             <Pencil />
@@ -132,7 +184,7 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
             value={tab}
             onValueChange={setTab}
             fullWidth
-            size="xs"
+            size="sm"
             aria-label={desktopCopy("协作设置", "Collaboration Settings")}
             options={[
               { value: 'overview', label: desktopCopy("编排", "Coordination"), icon: <ArkRelayOrbSvg /> },
@@ -414,6 +466,8 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                   })}
                 </ul>
               </Section>
+
+              <RoomMemorySection room={room} />
 
               <Section title={desktopCopy("操作", "Actions")}>
                 <div className="flex items-center gap-1.5">

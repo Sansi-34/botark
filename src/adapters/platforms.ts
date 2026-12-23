@@ -60,6 +60,24 @@ export const PLATFORMS: readonly PlatformDescriptor[] = [
     loginUrl: 'https://aistudio.google.com/apikey'
   },
   {
+    id: 'qwen',
+    name: 'Qwen (API Key)',
+    description: 'Alibaba DashScope 千问 API Key · 流式对话与本地会话历史',
+    availability: 'available',
+    monogram: 'Qw',
+    homeUrl: 'https://dashscope.console.aliyun.com',
+    loginUrl: 'https://dashscope.console.aliyun.com/apiKey'
+  },
+  {
+    id: 'doubao',
+    name: 'Doubao (API Key)',
+    description: '火山方舟豆包 API Key · 流式对话与本地会话历史',
+    availability: 'available',
+    monogram: 'Db',
+    homeUrl: 'https://ark.volcengine.com',
+    loginUrl: 'https://ark.volcengine.com/region:cn-beijing/apikey'
+  },
+  {
     id: 'gemini-web',
     name: 'Gemini Web (网页版)',
     description: 'Gemini 网页版 · Google 账号登录、Gems 自定义应用、关联服务与云端会话',
@@ -92,6 +110,14 @@ export const PLATFORMS: readonly PlatformDescriptor[] = [
     availability: 'available',
     monogram: 'DS',
     homeUrl: 'http://127.0.0.1:8797/mcp'
+  },
+  {
+    id: 'today',
+    name: 'Today',
+    description: 'Today 个人智能体 · 主动式个人助理（today.ai）',
+    availability: 'available',
+    monogram: 'Td',
+    homeUrl: 'https://today.ai'
   },
   {
     id: 'orca',

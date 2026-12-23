@@ -10,27 +10,41 @@ final class SyncProtocolTests: XCTestCase {
 
         let english = try localization("en")
         let chinese = try localization("zh-Hans")
+        let korean = try localization("ko")
         XCTAssertEqual(english.localizedString(forKey: "Scan to Pair", value: nil, table: nil), "Scan to Pair")
         XCTAssertEqual(chinese.localizedString(forKey: "Scan to Pair", value: nil, table: nil), "扫码配对")
+        XCTAssertEqual(korean.localizedString(forKey: "Scan to Pair", value: nil, table: nil), "스캔하여 페어링")
+        XCTAssertEqual(korean.localizedString(forKey: "Rooms", value: nil, table: nil), "대화방")
+        XCTAssertEqual(korean.localizedString(forKey: "Decision Inbox", value: nil, table: nil), "결정 보관함")
 
         let format = chinese.localizedString(forKey: "Agents Imported: %lld", value: nil, table: nil)
         XCTAssertEqual(String.localizedStringWithFormat(format, 4), "已导入 4 个智能体")
+        let koreanFormat = korean.localizedString(forKey: "Agents Imported: %lld", value: nil, table: nil)
+        XCTAssertEqual(String.localizedStringWithFormat(koreanFormat, 4), "에이전트 4개를 가져왔어요")
         XCTAssertEqual(
             chinese.localizedString(forKey: "NSCameraUsageDescription", value: nil, table: "InfoPlist"),
             "扫描 BotArk 电脑端二维码以配对设备。"
+        )
+        XCTAssertEqual(
+            korean.localizedString(forKey: "NSCameraUsageDescription", value: nil, table: "InfoPlist"),
+            "컴퓨터의 BotArk에서 QR 코드를 스캔해 이 기기를 페어링해요."
         )
     }
 
     func testStandaloneGroupFollowsLanguageWithoutRenamingUserGroups() throws {
         let en = try XCTUnwrap(Bundle(path: XCTUnwrap(Bundle.main.path(forResource: "en", ofType: "lproj"))))
         let zh = try XCTUnwrap(Bundle(path: XCTUnwrap(Bundle.main.path(forResource: "zh-Hans", ofType: "lproj"))))
-        for savedName in ["Personal Agents", "个人智能体"] {
+        let ko = try XCTUnwrap(Bundle(path: XCTUnwrap(Bundle.main.path(forResource: "ko", ofType: "lproj"))))
+        for savedName in ["Personal Agents", "个人智能体", "개인 에이전트"] {
             let saved = SyncedGroup(id: SyncedGroup.standaloneDefault.id, name: savedName)
             XCTAssertEqual(saved.displayName(in: en), "Personal Agents")
             XCTAssertEqual(saved.displayName(in: zh), "个人智能体")
+            XCTAssertEqual(saved.displayName(in: ko), "개인 에이전트")
         }
         XCTAssertEqual(SyncedGroup(id: "desktop-group", name: "Personal Agents").displayName(in: zh), "Personal Agents")
         XCTAssertEqual(SyncedGroup(id: SyncedGroup.standaloneDefault.id, name: "My team").displayName(in: zh), "My team")
+        XCTAssertEqual(SyncedGroup(id: "desktop-group", name: "Personal Agents").displayName(in: ko), "Personal Agents")
+        XCTAssertEqual(SyncedGroup(id: SyncedGroup.standaloneDefault.id, name: "My team").displayName(in: ko), "My team")
     }
 
     func testDesktopSnapshotReconcilesOptimisticSendByID() {
@@ -470,5 +484,348 @@ final class SyncProtocolTests: XCTestCase {
             reopenedSheet.clientRequestId(title: "评审", goal: "开始", memberIds: ["b1", "b2"], mode: .auto, turnLimit: 8),
             first
         )
+    }
+
+    func testDecisionsCapabilityNegotiationAndLegacySnapshotDecoding() throws {
+        XCTAssertTrue(DesktopBridgeClient.syncCapabilities.contains("decisions-v1"))
+        XCTAssertEqual(DesktopBridgeClient.decisionsCapability, "decisions-v1")
+
+        // Legacy desktop snapshots omit `decisions` and enriched approval metadata entirely.
+        let legacyJson = """
+        {
+          "version": 1, "updatedAtMs": 1, "hostName": "Old Mac", "selectedBotId": null,
+          "groups": [], "bots": [], "accounts": {}, "messages": {},
+          "approvals": {"acc_1": [{"id": "req_1", "status": "pending", "title": "Allow?"}]}
+        }
+        """
+        let legacy = try JSONDecoder().decode(WorkspaceSnapshot.self, from: Data(legacyJson.utf8))
+        XCTAssertNil(legacy.decisions)
+        XCTAssertNil(legacy.approvals["acc_1"]?.first?.decisionOptionDetails)
+        XCTAssertNil(legacy.approvals["acc_1"]?.first?.createdAt)
+
+        let updatedPair = try JSONDecoder().decode(
+            PairApiResponse.self,
+            from: Data(#"{"ok":true,"deviceId":"ios_1","deviceToken":"tok","capabilities":["room-create-v1","decisions-v1"]}"#.utf8)
+        )
+        XCTAssertEqual(updatedPair.capabilities, ["room-create-v1", "decisions-v1"])
+    }
+
+    func testDecodesUnifiedDecisionsEnrichedApprovalsAndWsDecisionsEvent() throws {
+        let json = """
+        {
+          "version": 1,
+          "updatedAtMs": 100,
+          "hostName": "Mac",
+          "selectedBotId": null,
+          "groups": [],
+          "bots": [{"id": "bot_m1", "platformId": "meta-muse", "name": "Muse", "groupId": "g", "activeAccountId": "acc_m1", "lastActivityAt": 1}],
+          "accounts": {"acc_m1": {"id": "acc_m1", "platformId": "meta-muse", "displayName": "Muse", "handle": "@muse", "status": "attention"}},
+          "messages": {},
+          "approvals": {
+            "acc_m1": [{
+              "id": "appr_1",
+              "status": "pending",
+              "title": "Share with github.com?",
+              "hasExplicitTitle": true,
+              "createdAt": 90,
+              "decisionOptions": ["allow_always", "deny"],
+              "decisionOptionDetails": [{"kind": "allow_always", "scope": "destination_domain"}, {"kind": "deny"}]
+            }]
+          },
+          "decisions": [
+            {
+              "id": "muse-sentinel:acc_m1:appr_1",
+              "source": "muse-sentinel",
+              "botId": "bot_m1",
+              "accountId": "acc_m1",
+              "platformId": "meta-muse",
+              "approvalId": "appr_1",
+              "title": "Share with github.com?",
+              "createdAt": 90,
+              "expiresAt": 9999999999999,
+              "status": "pending",
+              "options": [
+                {"id": "allow_always:destination_domain", "label": "Always allow this site", "style": "primary", "decision": "allow_always", "scope": "destination_domain"},
+                {"id": "deny", "label": "Deny", "style": "danger", "decision": "deny"}
+              ]
+            },
+            {
+              "id": "internal:portal:c1",
+              "source": "internal",
+              "accountId": "",
+              "platformId": "future-internal-platform",
+              "title": "Confirm dispatch?",
+              "createdAt": 50,
+              "expiresAt": 1,
+              "status": "pending",
+              "options": [{"id": "confirm", "label": "Confirm", "style": "primary"}]
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(WorkspaceSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.decisions?.count, 2)
+        let first = try XCTUnwrap(decoded.decisions?.first)
+        XCTAssertTrue(first.isPending(nowMs: 100))
+        XCTAssertEqual(first.platform, .metaMuse)
+        XCTAssertEqual(first.sourceBadge, "Muse Sentinel")
+        XCTAssertEqual(first.options[0].scope, "destination_domain")
+
+        // Unknown future platformId strings and expired decisions must not break decoding.
+        let second = try XCTUnwrap(decoded.decisions?.last)
+        XCTAssertNil(second.platform)
+        XCTAssertFalse(second.isPending(nowMs: 100))
+        XCTAssertEqual(decoded.approvals["acc_m1"]?.first?.decisionOptionDetails?.first?.scope, "destination_domain")
+
+        let ws = try JSONDecoder().decode(
+            MobileWsEnvelope.self,
+            from: Data(#"{"type":"decisions","decisions":[{"id":"hermes:acc_h:1","source":"hermes","accountId":"acc_h","platformId":"hermes","title":"Run?","createdAt":1,"status":"pending","options":[{"id":"allow_once","label":"Allow once"}]}]}"#.utf8)
+        )
+        XCTAssertEqual(ws.decisions?.first?.id, "hermes:acc_h:1")
+    }
+
+    func testDecisionRequestTrackerAndResponseDecoding() throws {
+        var tracker = DecisionRequestTracker()
+        let first = tracker.clientRequestId(decisionId: "d1", optionId: "allow_once")
+        XCTAssertTrue(first.hasPrefix("ios_decide_"))
+        XCTAssertEqual(tracker.clientRequestId(decisionId: "d1", optionId: "allow_once"), first)
+        XCTAssertNotEqual(tracker.clientRequestId(decisionId: "d1", optionId: "deny"), first)
+        XCTAssertNotEqual(tracker.clientRequestId(decisionId: "d2", optionId: "allow_once"), first)
+        tracker.clear(decisionId: "d1")
+        XCTAssertNotEqual(tracker.clientRequestId(decisionId: "d1", optionId: "allow_once"), first)
+
+        let encoded = try JSONEncoder().encode(DecideDecisionRequest(optionId: "allow_once", clientRequestId: first))
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(obj["optionId"] as? String, "allow_once")
+        XCTAssertEqual(obj["clientRequestId"] as? String, first)
+
+        let ok = try JSONDecoder().decode(
+            DecideDecisionApiResponse.self,
+            from: Data(#"{"ok":true,"decisionId":"d1","optionId":"allow_once","status":"resolved"}"#.utf8)
+        )
+        XCTAssertTrue(ok.ok)
+        XCTAssertEqual(ok.status, "resolved")
+
+        for code in ["unknown_decision", "already_resolved", "decision_expired", "invalid_option", "duplicate_request"] {
+            let err = try JSONDecoder().decode(
+                DecideDecisionApiResponse.self,
+                from: Data("{\"ok\":false,\"code\":\"\(code)\",\"message\":\"Rejected\"}".utf8)
+            )
+            XCTAssertFalse(err.ok)
+            XCTAssertEqual(err.code, code)
+        }
+    }
+
+    @MainActor
+    func testDecisionLocalNotificationsOnlyFireOncePerPendingDecisionAndUseStableIdentifier() throws {
+        let store = BotArkStore()
+        store.wipeAllLocalData()
+        store.connectionState = .connected(hostName: "Mac", activeHost: "127.0.0.1")
+        store.desktopCapabilities = ["decisions-v1"]
+        let d1 = SyncedDecision(
+            id: "hermes:acc_h:1", source: "hermes", accountId: "acc_h", platformId: "hermes",
+            title: "Run ls", createdAt: 10, status: "pending",
+            options: [SyncedDecisionOption(id: "allow_once", label: "Allow once")]
+        )
+        let d2 = SyncedDecision(
+            id: "muse-sentinel:acc_m:2", source: "muse-sentinel", accountId: "acc_m", platformId: "meta-muse",
+            title: "Share file", createdAt: 20, status: "pending",
+            options: [SyncedDecisionOption(id: "allow_once", label: "Allow once")]
+        )
+        let makeEnvelope: ([SyncedDecision]) -> MobileWsEnvelope = { decisions in
+            let data = try! JSONEncoder().encode(["decisions": decisions])
+            let obj = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+            var dict: [String: Any] = ["type": "decisions"]
+            dict["decisions"] = obj["decisions"]
+            let raw = try! JSONSerialization.data(withJSONObject: dict)
+            return try! JSONDecoder().decode(MobileWsEnvelope.self, from: raw)
+        }
+
+        store.handleWsEnvelope(makeEnvelope([d1]))
+        store.handleWsEnvelope(makeEnvelope([d1]))
+        store.handleWsEnvelope(makeEnvelope([d1, d2]))
+        store.handleWsEnvelope(makeEnvelope([d1, d2]))
+
+        XCTAssertEqual(store.postedNotifications.map(\.id), ["decision:hermes:acc_h:1", "decision:muse-sentinel:acc_m:2"])
+
+        // Once d1 is resolved/expired and later reappears as pending, it may notify again.
+        var resolvedD1 = d1
+        resolvedD1 = SyncedDecision(
+            id: d1.id, source: d1.source, accountId: d1.accountId, platformId: d1.platformId,
+            title: d1.title, createdAt: d1.createdAt, status: "resolved", options: d1.options
+        )
+        store.handleWsEnvelope(makeEnvelope([resolvedD1, d2]))
+        store.handleWsEnvelope(makeEnvelope([d1, d2]))
+        XCTAssertEqual(store.postedNotifications.map(\.id), [
+            "decision:hermes:acc_h:1", "decision:muse-sentinel:acc_m:2", "decision:hermes:acc_h:1"
+        ])
+        store.wipeAllLocalData()
+    }
+
+    @MainActor
+    func testStandaloneApprovalsExcludeDesktopDecisionsWhenDirectCredentialsSynced() {
+        let store = BotArkStore()
+        store.wipeAllLocalData()
+        store.directHermesCredentials = [
+            DirectHermesCredential(accountId: "acc_desktop_hermes", baseUrl: "http://127.0.0.1:8642"),
+            DirectHermesCredential(accountId: "acc_ios_hermes_local", baseUrl: "http://127.0.0.1:8643")
+        ]
+        store.snapshot.approvals = [
+            "acc_desktop_hermes": [SyncedApproval(id: "req_shared", status: "pending", title: "Shared desktop approval")],
+            "acc_ios_hermes_local": [SyncedApproval(id: "req_local", status: "pending", title: "Phone-local approval")]
+        ]
+        store.snapshot.decisions = [
+            SyncedDecision(
+                id: "hermes:acc_desktop_hermes:req_shared", source: "hermes",
+                accountId: "acc_desktop_hermes", platformId: "hermes", approvalId: "req_shared",
+                title: "Shared desktop approval", createdAt: 1, status: "pending",
+                options: [SyncedDecisionOption(id: "allow_once", label: "Allow once")]
+            )
+        ]
+        store.connectionState = .connected(hostName: "Mac", activeHost: "127.0.0.1")
+        store.desktopCapabilities = ["decisions-v1"]
+        XCTAssertEqual(store.pendingDecisions.map(\.id), ["hermes:acc_desktop_hermes:req_shared"])
+        XCTAssertEqual(store.standalonePendingApprovals.map(\.id), ["acc_ios_hermes_local::req_local"])
+        XCTAssertEqual(store.inboxBadgeCount, 2)
+        store.wipeAllLocalData()
+    }
+
+    @MainActor
+    func testStoreDecisionInboxCapabilityGateAndDoubleTapGuard() async {
+        let store = BotArkStore()
+        store.wipeAllLocalData()
+        store.snapshot.decisions = [
+            SyncedDecision(
+                id: "hermes:acc_h:1", source: "hermes", accountId: "acc_h", platformId: "hermes",
+                title: "Run ls", createdAt: 10, status: "pending",
+                options: [SyncedDecisionOption(id: "allow_once", label: "Allow once", style: "primary")]
+            ),
+            SyncedDecision(
+                id: "hermes:acc_h:2", source: "hermes", accountId: "acc_h", platformId: "hermes",
+                title: "Expired", createdAt: 5, expiresAt: 1, status: "pending",
+                options: [SyncedDecisionOption(id: "allow_once", label: "Allow once")]
+            )
+        ]
+        // Older desktop (no `decisions-v1` capability): falls back to legacy approvals UI.
+        store.connectionState = .connected(hostName: "Mac", activeHost: "127.0.0.1")
+        store.desktopCapabilities = ["room-create-v1"]
+        XCTAssertFalse(store.supportsDecisionInbox)
+        XCTAssertEqual(store.inboxBadgeCount, 0)
+
+        // Updated desktop echoes `decisions-v1`.
+        store.desktopCapabilities = ["room-create-v1", "decisions-v1"]
+        XCTAssertTrue(store.supportsDecisionInbox)
+        XCTAssertEqual(store.pendingDecisions.map(\.id), ["hermes:acc_h:1"])
+        XCTAssertEqual(store.inboxBadgeCount, 1)
+
+        // Double-tap guard: second call while in flight returns immediately without overwriting state.
+        let decision = try! XCTUnwrap(store.pendingDecisions.first)
+        store.decidingDecisionIds.insert(decision.id)
+        store.pairedDesktop = PairedDesktopInfo(
+            deviceId: "ios_t", deviceToken: "tok", hostName: "Mac", activeHost: "127.0.0.1",
+            candidateHosts: ["127.0.0.1"], port: 1, fingerprint: "AA", pairedAtMs: 1
+        )
+        await store.decideDecision(decision, option: decision.options[0])
+        XCTAssertTrue(store.decidingDecisionIds.contains(decision.id))
+        XCTAssertNil(store.decisionFeedback[decision.id])
+        store.wipeAllLocalData()
+    }
+
+    func testDsBotSecretDecisionMetadataAndWriteOnlyRequest() throws {
+        let json = """
+        {
+          "id": "ds-bot-secret:acc-1:req-1",
+          "source": "ds-bot-secret",
+          "accountId": "acc-1",
+          "platformId": "ds-bot",
+          "approvalId": "req-1",
+          "title": "Chief needs NAS_PASSWORD",
+          "createdAt": 1000,
+          "status": "pending",
+          "options": [
+            {"id": "fill", "label": "Save", "style": "primary"},
+            {"id": "cancel", "label": "Cancel", "style": "danger"}
+          ],
+          "secretInput": {
+            "requestId": "req-1",
+            "name": "NAS_PASSWORD",
+            "kind": "fill",
+            "delivery": "vault",
+            "botName": "Chief",
+            "purpose": "Unlock NAS",
+            "minLength": 4,
+            "allowsScope": true
+          }
+        }
+        """
+        let decision = try JSONDecoder().decode(SyncedDecision.self, from: Data(json.utf8))
+        XCTAssertEqual(decision.platform, .dsBot)
+        XCTAssertEqual(decision.sourceBadge, "DS Bot")
+        XCTAssertEqual(decision.secretInput?.name, "NAS_PASSWORD")
+        XCTAssertEqual(decision.secretInput?.allowsScope, true)
+        XCTAssertEqual(PlatformId.dsBot.assetImageName, "PlatformDsBot")
+
+        let snapshot = WorkspaceSnapshot(
+            version: 1, updatedAtMs: 1000, hostName: "PC", selectedBotId: nil,
+            groups: [], bots: [], accounts: [:], messages: [:], approvals: [:],
+            decisions: [decision]
+        )
+        let snapshotData = try JSONEncoder().encode(snapshot)
+        XCTAssertFalse(String(data: snapshotData, encoding: .utf8)!.contains("WriteOnlyCanary"))
+
+        let request = DecideDecisionRequest(
+            optionId: "fill", clientRequestId: "ios_req_1", secretValue: "WriteOnlyCanary!123", secretScope: "bot"
+        )
+        let body = try JSONEncoder().encode(request)
+        let decodedBody = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        XCTAssertEqual(decodedBody?["optionId"] as? String, "fill")
+        XCTAssertEqual(decodedBody?["secretScope"] as? String, "bot")
+        XCTAssertEqual(decodedBody?["secretValue"] as? String, "WriteOnlyCanary!123")
+        XCTAssertTrue(DesktopBridgeClient.syncCapabilities.contains("secret-input-v1"))
+    }
+
+    @MainActor
+    func testSecretInputCapabilityGateAndReadOnlyMetadata() throws {
+        let json = """
+        {
+          "id": "ds-bot-secret:acc_ds:r1",
+          "source": "ds-bot-secret",
+          "accountId": "acc_ds",
+          "platformId": "ds-bot",
+          "title": "Chief needs KEY",
+          "createdAt": 1,
+          "status": "pending",
+          "options": [{"id": "fill", "label": "Save"}, {"id": "cancel", "label": "Cancel"}],
+          "secretInput": {
+            "requestId": "r1", "name": "KEY", "kind": "fill", "delivery": "vault",
+            "botName": "Chief", "minLength": 4, "allowsScope": true, "readOnly": true
+          }
+        }
+        """
+        let decision = try JSONDecoder().decode(SyncedDecision.self, from: Data(json.utf8))
+        XCTAssertEqual(decision.secretInput?.readOnly, true)
+
+        let store = BotArkStore()
+        store.wipeAllLocalData()
+        store.connectionState = .connected(hostName: "Mac", activeHost: "127.0.0.1")
+        store.desktopCapabilities = ["decisions-v1"]
+        XCTAssertFalse(store.supportsSecretInput)
+        store.desktopCapabilities = ["decisions-v1", "secret-input-v1"]
+        XCTAssertTrue(store.supportsSecretInput)
+        store.connectionState = .offline(hostName: "Mac")
+        XCTAssertFalse(store.supportsSecretInput)
+        store.wipeAllLocalData()
+
+        var lockedMeta = decision.secretInput!
+        lockedMeta = SyncedDecisionSecretInput(
+            requestId: lockedMeta.requestId, name: lockedMeta.name, kind: lockedMeta.kind,
+            delivery: lockedMeta.delivery, botName: lockedMeta.botName,
+            minLength: lockedMeta.minLength, allowsScope: lockedMeta.allowsScope,
+            locked: true, readOnly: false
+        )
+        XCTAssertTrue(lockedMeta.canCancel)
+        XCTAssertFalse(lockedMeta.canFillOrAllow)
+        XCTAssertFalse(decision.secretInput!.canFillOrAllow)
+        XCTAssertFalse(decision.secretInput!.canCancel)
     }
 }

@@ -3,7 +3,8 @@ import { usePromptSlashMenu } from './PromptSlashMenu'
 import { WorkspaceTools } from '@/rooms/WorkspaceTools'
 import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
 import type { AttachmentMeta } from '@adapters/types'
-import { ArrowUp, CornerDownRight, FileText, Film, Loader2, LogIn, Music, Plus, PlugZap, Square, X } from 'lucide-react'
+import { OUTBOX_MAX_ATTACHMENTS, OUTBOX_MAX_ATTACHMENT_APPROX_MB, checkOutboxAttachmentLimits } from '@shared/outbox'
+import { ArrowUp, CornerDownRight, FileText, Film, ListPlus, Loader2, LogIn, Music, Plus, PlugZap, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { cn } from '@/lib/cn'
@@ -12,6 +13,7 @@ import { useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount } from '@/types'
 import { t } from '@/lib/i18n'
 import {
+  attachmentLimitMb,
   createAttachmentDraft,
   formatUnsupportedAttachmentReason,
   type DraftAttachment,
@@ -23,7 +25,12 @@ interface ComposerProps {
   bot: Bot
   account: BotAccount | undefined
   typing?: boolean
+  busy?: boolean
   onSend: (text: string, attachments: AttachmentMeta[]) => void
+  onQueue?: (
+    text: string,
+    attachments: AttachmentMeta[]
+  ) => Promise<{ ok: boolean; error?: string } | void> | { ok: boolean; error?: string } | void
   onCancel?: () => void
   onConnect: (accountId: string) => void
   onMuseLogin?: (accountId: string) => void
@@ -95,6 +102,8 @@ function ConnectionNotice({
                 : isDot
                   ? desktopCopy("登录 ChatGPT Dot 或在右侧导入 AT / RT 后即可发消息", "Sign in to ChatGPT Dot or import credentials to send messages.")
                   : account.platformId === 'gemini' ? t('Connect a Gemini API key to send messages')
+                  : account.platformId === 'qwen' ? t('Connect a Qwen API key to send messages')
+                  : account.platformId === 'doubao' ? t('Connect a Doubao API key to send messages')
                   : isGeminiWeb
                     ? desktopCopy("登录 Gemini 网页版（gemini.google.com）后即可发消息，支持 Gems 与已关联服务", "Sign in to Gemini Web (gemini.google.com) to send messages with Gems and linked services.")
                   : isHermes
@@ -110,6 +119,14 @@ function ConnectionNotice({
       {account.platformId === 'gemini' ? (
         <Button size="sm" onClick={() => useBotStore.getState().setSettingsOpen(true, 'gemini-accounts')}>
           {t('Configure Gemini connection')}
+        </Button>
+      ) : account.platformId === 'qwen' ? (
+        <Button size="sm" onClick={() => useBotStore.getState().setSettingsOpen(true, 'qwen-accounts')}>
+          {t('Configure Qwen connection')}
+        </Button>
+      ) : account.platformId === 'doubao' ? (
+        <Button size="sm" onClick={() => useBotStore.getState().setSettingsOpen(true, 'doubao-accounts')}>
+          {t('Configure Doubao connection')}
         </Button>
       ) : isGeminiWeb && !isError ? (
         <>
@@ -182,7 +199,7 @@ function ConnectionNotice({
   )
 }
 
-export function Composer({ bot, account, typing = false, onSend, onCancel, onConnect, onMuseLogin, onGrokLogin, onHarkLogin, onDotLogin, onAntigravityLogin, onCueLogin, hideNotice = false, draftKey, draftStore }: ComposerProps) {
+export function Composer({ bot, account, typing = false, busy, onSend, onQueue, onCancel, onConnect, onMuseLogin, onGrokLogin, onHarkLogin, onDotLogin, onAntigravityLogin, onCueLogin, hideNotice = false, draftKey, draftStore }: ComposerProps) {
   useDesktopLocale()
   const [text, setText] = useState(() => (draftKey ? draftStore?.get(draftKey)?.text : undefined) ?? '')
   const [attachments, setAttachments] = useState<DraftAttachment[]>(() =>
@@ -198,10 +215,14 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
     if (!mountedRef.current || !key || !draftStore) return
     draftStore.set(key, { botId: bot.id, accountId: bot.activeAccountId }, { text: nextText, attachments: nextAttachments })
   }
+  const [queueError, setQueueError] = useState<string | null>(null)
+  const queueingRef = useRef(false)
+  const [queueing, setQueueing] = useState(false)
   const updateText = (next: string) => {
     if (!mountedRef.current) return
     textRef.current = next
     setText(next)
+    setQueueError(null)
     persistDraft(next, attachmentsRef.current)
   }
   const platformIdRef = useRef(bot.platformId)
@@ -210,28 +231,49 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
     if (!mountedRef.current) return
     attachmentsRef.current = next
     setAttachments(next)
+    setQueueError(null)
     persistDraft(textRef.current, next)
   }, (): UnsupportedAttachmentReason | undefined => {
     const platformId = platformIdRef.current
-    return platformId === 'gemini-web' || platformId === 'orca' ? platformId : undefined
-  }, attachmentsRef.current))
+    return platformId === 'orca' ? platformId : undefined
+  }, attachmentsRef.current, () => platformIdRef.current))
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
     }
   }, [])
+  useEffect(() => {
+    void draft.revalidate()
+  }, [bot.platformId, draft])
   const [dragging, setDragging] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const replyTarget = useBotStore((s) => s.replyingTo[bot.id])
   const setReplyTarget = useBotStore((s) => s.setReplyTarget)
 
-  const connected = account?.status === 'online' || account?.status === 'busy' || account?.status === 'attention'
+  const connected =
+    !account?.pending && (account?.status === 'online' || account?.status === 'busy' || account?.status === 'attention')
+  const isBusy = busy ?? typing
   const [multiline, setMultiline] = useState(false)
   const expanded = multiline || attachments.length > 0 || Boolean(replyTarget)
   const hasContent = text.trim().length > 0 || attachments.length > 0
-  const canSend = connected && hasContent && attachments.every((entry) => entry.status === 'ready')
+  const attachmentsReady = attachments.every((entry) => entry.status === 'ready')
+  const canSend = connected && !queueing && hasContent && attachmentsReady
+  const canQueue = Boolean(onQueue) && !queueing && hasContent && attachmentsReady
+  const queueLimitViolation =
+    attachments.length > 0 ? checkOutboxAttachmentLimits(attachments.map((entry) => entry.file)) : null
+  const queueLimitMessage =
+    queueLimitViolation === 'count'
+      ? t('Queued follow-ups support up to {max} attachments. Remove some attachments or send directly when online.', {
+          max: OUTBOX_MAX_ATTACHMENTS
+        })
+      : queueLimitViolation === 'size'
+        ? t(
+            'Attachments are too large to queue (max {maxMb} MB total). Send directly when online or attach smaller files.',
+            { maxMb: OUTBOX_MAX_ATTACHMENT_APPROX_MB }
+          )
+        : null
 
   // The palette asks for focus after jumping to a bot.
   useEffect(() => {
@@ -250,9 +292,66 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
 
   const prompts = usePromptSlashMenu(textareaRef, text, updateText, resize, bot.name)
 
-  const submit = () => {
+  const queueFollowUp = async () => {
+    if (queueingRef.current) return
     const sendable = draft.forSend()
-    if (!connected || !sendable || (!text.trim() && sendable.length === 0)) return
+    if (!onQueue || !sendable || (!text.trim() && sendable.length === 0)) return
+    const currentViolation = checkOutboxAttachmentLimits(sendable)
+    if (currentViolation) {
+      setQueueError(queueLimitMessage)
+      return
+    }
+    const submittedText = text
+    const submittedAttachmentIds = sendable.map((entry) => entry.id)
+    queueingRef.current = true
+    setQueueing(true)
+    setQueueError(null)
+    let succeeded = false
+    try {
+      const result = await onQueue(submittedText, sendable)
+      if (result && result.ok === false) {
+        if (mountedRef.current) {
+          setQueueError(result.error ?? t('Could not queue follow-up: {reason}', { reason: 'Unknown error' }))
+        }
+        return
+      }
+      succeeded = true
+    } catch (error) {
+      if (mountedRef.current) {
+        const reason = error instanceof Error ? error.message : String(error)
+        setQueueError(t('Could not queue follow-up: {reason}', { reason }))
+      }
+      return
+    } finally {
+      queueingRef.current = false
+      if (mountedRef.current) setQueueing(false)
+    }
+    if (!succeeded || !mountedRef.current) return
+    const currentIds = attachmentsRef.current.map((entry) => entry.file.id)
+    const attachmentsUnchanged =
+      currentIds.length === submittedAttachmentIds.length &&
+      currentIds.every((id, index) => id === submittedAttachmentIds[index])
+    if (textRef.current === submittedText && attachmentsUnchanged) {
+      updateText('')
+      draft.clear()
+      requestAnimationFrame(resize)
+      return
+    }
+    // Preserve anything typed or attached while the enqueue was in flight; only clear the submitted snapshot.
+    if (textRef.current === submittedText) updateText('')
+    for (const id of submittedAttachmentIds) draft.remove(id)
+    requestAnimationFrame(resize)
+  }
+
+  const submit = () => {
+    if (queueingRef.current) return
+    const sendable = draft.forSend()
+    if (!sendable || (!text.trim() && sendable.length === 0)) return
+    if (!connected) {
+      if (onQueue) void queueFollowUp()
+      return
+    }
+    setQueueError(null)
     onSend(text, sendable)
     updateText('')
     draft.clear()
@@ -267,6 +366,13 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
       return
     }
     // Respect IME composition (e.g. Chinese/Japanese input) before sending.
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.nativeEvent.isComposing) {
+      if (canQueue) {
+        event.preventDefault()
+        void queueFollowUp()
+      }
+      return
+    }
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault()
       submit()
@@ -297,6 +403,19 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
             onAntigravityLogin={onAntigravityLogin ? () => onAntigravityLogin(account.id) : undefined}
             onCueLogin={onCueLogin ? () => onCueLogin(account.id) : undefined}
           />
+        )}
+        {queueError && (
+          <p
+            role="alert"
+            className="mb-2 rounded-xl border border-status-error/30 bg-status-error/5 px-3 py-1.5 text-[12.5px] text-status-error"
+          >
+            {queueError}
+          </p>
+        )}
+        {!queueError && onQueue && (!connected || isBusy) && queueLimitMessage && attachmentsReady && (
+          <p role="status" className="mb-2 px-1 text-[12px] text-ink-secondary">
+            {queueLimitMessage}
+          </p>
         )}
 
         <div
@@ -346,7 +465,7 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
                 const detail = {
                   reading: t('Reading attachment…'),
                   ready: formatBytes(file.size),
-                  'too-large': t('File exceeds {limit} MB', { limit: image ? 20 : 50 }),
+                  'too-large': t('File exceeds {limit} MB', { limit: attachmentLimitMb(bot.platformId, file.mimeType) }),
                   empty: t('Empty file'),
                   'read-failed': t('Could not read file'),
                   unsupported: formatUnsupportedAttachmentReason(reason)
@@ -451,20 +570,51 @@ export function Composer({ bot, account, typing = false, onSend, onCancel, onCon
               aria-label={`Message ${bot.name}`}
               className="block max-h-[200px] min-h-8 flex-1 resize-none bg-transparent px-1 py-[5px] text-[14px] leading-[22px] text-ink outline-none placeholder:text-ink-muted"
             />
-            {(!typing || !onCancel || hasContent) && (
+            {onQueue && connected && isBusy && hasContent && (
               <button
                 type="button"
-                onClick={submit}
-                disabled={!canSend}
-                aria-label={t('Send message')}
-                title={t('Send (Enter)')}
+                onClick={() => void queueFollowUp()}
+                disabled={!canQueue}
+                aria-label={t('Queue follow-up')}
+                title={t('Queue follow-up')}
                 className={cn(
-                  'press-icon grid size-8 shrink-0 place-items-center rounded-full',
-                  canSend ? 'bg-accent-600 text-white hover:bg-accent-700' : 'bg-hover text-ink-faint'
+                  'press-icon grid size-8 shrink-0 place-items-center rounded-full border border-accent-600/30 bg-accent-50 text-accent-600 hover:bg-accent-100',
+                  !canQueue && 'opacity-40'
                 )}
               >
-                <ArrowUp className="size-4" strokeWidth={2.25} />
+                <ListPlus className="size-4" strokeWidth={2.1} />
               </button>
+            )}
+            {!connected && onQueue ? (
+              <button
+                type="button"
+                onClick={() => void queueFollowUp()}
+                disabled={!canQueue}
+                aria-label={t('Queue follow-up')}
+                title={t('Queue follow-up')}
+                className={cn(
+                  'press-icon grid size-8 shrink-0 place-items-center rounded-full',
+                  canQueue ? 'bg-accent-600 text-white hover:bg-accent-700' : 'bg-hover text-ink-faint'
+                )}
+              >
+                <ListPlus className="size-4" strokeWidth={2.1} />
+              </button>
+            ) : (
+              (!typing || !onCancel || hasContent) && (
+                <button
+                  type="button"
+                  onClick={submit}
+                  disabled={!canSend}
+                  aria-label={t('Send message')}
+                  title={t('Send (Enter)')}
+                  className={cn(
+                    'press-icon grid size-8 shrink-0 place-items-center rounded-full',
+                    canSend ? 'bg-accent-600 text-white hover:bg-accent-700' : 'bg-hover text-ink-faint'
+                  )}
+                >
+                  <ArrowUp className="size-4" strokeWidth={2.25} />
+                </button>
+              )
             )}
             {typing && onCancel && (
               <button

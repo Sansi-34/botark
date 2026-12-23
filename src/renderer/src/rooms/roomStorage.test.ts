@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { CollabRoom, RoomMessage } from './model'
+import { advanceRoomMemory } from './roomMemory'
 import { createShardedRoomStorage, roomShardKey, type RoomPersistedState } from './roomStorage'
 
 const KEY = 'botark-collaboration-rooms'
@@ -292,6 +293,79 @@ describe('createShardedRoomStorage', () => {
     expect(compacted.at(-1)?.text).toMatch(/^\[Message body omitted/)
   })
 
+  it('compacts message references so large attachments cannot wipe the whole transcript', () => {
+    const store = makeStorage(Infinity, 30_000)
+    const persistence = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0 })
+    const state = makeState()
+    const bigRef = { label: 'big.txt', text: 'r'.repeat(100_000) }
+    state.rooms[0] = room('room-a', [
+      post('b1', 'brief one', { references: Array.from({ length: 12 }, () => ({ ...bigRef })) }),
+      post('b2', 'brief two', { references: Array.from({ length: 12 }, () => ({ ...bigRef })) })
+    ])
+    persistence.storage.setItem(KEY, { state, version: 0 })
+
+    const restored = readState(persistence)!.state.rooms
+    const compacted = restored.find((r) => r.id === 'room-a')!.messages
+    // Before references were compacted, 2 x 12 x 100K refs exceeded every
+    // tier's byte budget and the shard fell through to the count: 0 tier.
+    expect(compacted).toHaveLength(2)
+    for (const message of compacted) {
+      for (const ref of message.references ?? []) {
+        expect(ref.text).toMatch(/^\[Message body omitted/)
+        expect(ref.text.length).toBeLessThan(100_000)
+      }
+    }
+  })
+
+  it('rebases member.cursor and memory.coveredCount when shard compaction front-trims messages', () => {
+    const store = makeStorage(Infinity, 90_000)
+    const persistence = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0 })
+    const messages = Array.from({ length: 260 }, (_, i) => post(`m_${i}`, `Turn ${i} ${'x'.repeat(300)}`))
+    const target = room('room-trim', messages, {
+      members: [
+        { botId: 'bot-behind', accountId: 'a1', platform: 'hermes', name: 'Behind', sessionId: 's1', cursor: 250 },
+        { botId: 'bot-unseen', accountId: 'a2', platform: 'hermes', name: 'Unseen', sessionId: 's2', cursor: 230 },
+        { botId: 'bot-new', accountId: 'a3', platform: 'hermes', name: 'New', cursor: 0 }
+      ],
+      memory: { version: 1, coveredCount: 260, foldedCount: 260, digest: [], decisions: [], artifacts: [], updatedAt: 1 }
+    })
+    persistence.storage.setItem(KEY, { state: { rooms: [target] }, version: 0 })
+
+    const restored = readState(persistence)!.state.rooms[0]!
+    expect(restored.messages.length).toBe(200)
+    expect(restored.messages[0]?.id).toBe('m_60')
+    const [behind, unseen, fresh] = restored.members
+    expect(behind?.cursor).toBe(190)
+    expect(unseen?.cursor).toBe(170)
+    expect(fresh?.cursor).toBe(0)
+    expect(restored.memory?.coveredCount).toBe(200)
+  })
+
+  it('repairs un-rebased cursors and coveredCount when hydrating legacy already-trimmed shards', () => {
+    const store = makeStorage()
+    const shard = Array.from({ length: 20 }, (_, i) => post(`tail_${i}`, `Retained ${i}`))
+    store.setItem(roomShardKey(KEY, 'legacy-trimmed'), JSON.stringify(shard))
+    store.setItem(KEY, JSON.stringify({
+      state: {
+        rooms: [{
+          ...room('legacy-trimmed', []),
+          members: [
+            { botId: 'b-over', accountId: 'a1', platform: 'hermes', name: 'Over', sessionId: 's1', cursor: 45 },
+            { botId: 'b-mid', accountId: 'a2', platform: 'hermes', name: 'Mid', sessionId: 's2', cursor: 32 }
+          ],
+          memory: { version: 1, coveredCount: 45, foldedCount: 45, digest: [], decisions: [], artifacts: [], updatedAt: 1 }
+        }]
+      },
+      roomShards: { 'legacy-trimmed': 20 },
+      version: 0
+    }))
+    const persistence = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0 })
+    const restored = readState(persistence)!.state.rooms[0]!
+    expect(restored.members[0]?.cursor).toBe(20)
+    expect(restored.members[1]?.cursor).toBe(7)
+    expect(restored.memory?.coveredCount).toBe(20)
+  })
+
   it('compacts across all room shards under origin-wide quota pressure and reports errors only if nothing fits', () => {
     const rooms = Array.from({ length: 8 }, (_, r) =>
       room(`room-${r}`, Array.from({ length: 40 }, (_, m) => post(`m${r}_${m}`, 'y'.repeat(3_000))))
@@ -344,5 +418,85 @@ describe('createShardedRoomStorage', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('compacts large stored room memory in manifest stubs under a 4 MiB quota without deleting existing transcripts', () => {
+    // 4 MiB UTF-16 quota = 2,097,152 UTF-16 code units (matches QUOTA_FALLBACK_BYTES).
+    const store = makeStorage(2_097_152)
+    const onError = vi.fn()
+    const persistence = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0, onError })
+    const denseRooms: CollabRoom[] = Array.from({ length: 60 }, (_, r) => {
+      const messages: RoomMessage[] = Array.from({ length: 220 }, (_, i) => ({
+        id: `r${r}_m${i}`,
+        author: 'User',
+        text: `[DECISION] Human architecture rule ${i} for room ${r}: preserve backward compatibility and deterministic shard ordering across sync.\nSee \`src/rooms/room-${r}/rule-${i}.ts\`.`,
+        createdAt: 1_760_000_000_000 + i
+      }))
+      return advanceRoomMemory(room(`dense-${r}`, messages), { now: 100 })
+    })
+    const originalMemoryJson = JSON.stringify(denseRooms[0]!.memory)
+
+    // Persist incrementally in batches of 10 rooms, as real rooms accumulate over time.
+    let committed: CollabRoom[] = []
+    for (let batch = 0; batch < denseRooms.length; batch += 10) {
+      committed = [...committed, ...denseRooms.slice(batch, batch + 10)]
+      persistence.storage.setItem(KEY, { state: { rooms: committed }, version: batch })
+    }
+
+    expect(onError).not.toHaveBeenCalled()
+    // Live in-memory memory objects must never be mutated by stub-tier compaction.
+    expect(JSON.stringify(denseRooms[0]!.memory)).toBe(originalMemoryJson)
+
+    const remainingShardKeys = [...store.map.keys()].filter((k) => k.startsWith(`${KEY}:room:`))
+    expect(remainingShardKeys.length).toBeGreaterThan(0)
+
+    const reader = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0 })
+    const restored = readState(reader)!.state.rooms
+    expect(restored).toHaveLength(60)
+    const withMessages = restored.filter((r) => r.messages.length > 0)
+    expect(withMessages.length).toBeGreaterThan(0)
+    // Early decisions remain recoverable from compacted memory even after quota compaction.
+    expect(restored[0]?.memory?.decisions.some((d) => d.text.includes('Human architecture rule 0')) ||
+      restored[0]?.memory?.archive?.some((d) => d.text.includes('Human architecture rule 0'))).toBe(true)
+  })
+
+  it('rolls back shard deletions when global compaction still cannot persist the manifest', () => {
+    const store = makeStorage()
+    const writer = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0 })
+    const initial: RoomPersistedState = {
+      rooms: [
+        room('keep-a', [post('a1', 'first transcript A'), post('a2', 'second transcript A')]),
+        room('keep-b', [post('b1', 'first transcript B')])
+      ]
+    }
+    writer.storage.setItem(KEY, { state: initial, version: 0 })
+    const manifestBefore = store.getItem(KEY)!
+    const shardABefore = store.getItem(roomShardKey(KEY, 'keep-a'))!
+    const shardBBefore = store.getItem(roomShardKey(KEY, 'keep-b'))!
+
+    // Force every manifest write on the next flush to exceed quota while shard deletes/writes succeed.
+    const realSetItem = store.setItem
+    vi.spyOn(store, 'setItem').mockImplementation((k: string, v: string) => {
+      if (k === KEY) throw new DOMException('Storage is full', 'QuotaExceededError')
+      realSetItem(k, v)
+    })
+    const onError = vi.fn()
+    const failing = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0, onError })
+    const dirty: RoomPersistedState = {
+      rooms: initial.rooms.map((r) => ({
+        ...r,
+        messages: Array.from({ length: 80 }, (_, i) => post(`${r.id}_${i}`, 'z'.repeat(4_000)))
+      }))
+    }
+    failing.storage.setItem(KEY, { state: dirty, version: 0 })
+    expect(onError).toHaveBeenCalledOnce()
+
+    // Existing shards and manifest must remain untouched so prior transcripts survive reload.
+    expect(store.getItem(KEY)).toBe(manifestBefore)
+    expect(store.getItem(roomShardKey(KEY, 'keep-a'))).toBe(shardABefore)
+    expect(store.getItem(roomShardKey(KEY, 'keep-b'))).toBe(shardBBefore)
+    vi.restoreAllMocks()
+    const reader = createShardedRoomStorage({ name: KEY, backing: () => store, debounceMs: 0 })
+    expect(readState(reader)!.state).toEqual(initial)
   })
 })

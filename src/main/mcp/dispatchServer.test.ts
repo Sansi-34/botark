@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import type { DispatchAgentTarget, DispatchGrokAgentOption } from '@shared/dispatchMcp'
+import type { DispatchAgentTarget, DispatchCategoryPolicies, DispatchGrokAgentOption } from '@shared/dispatchMcp'
 import {
   generateDispatchToken,
   hashDispatchToken,
@@ -120,7 +120,7 @@ describe('dispatch MCP HTTP server', () => {
 
     const client = await connectClient(server.mcpUrl, token)
     const tools = await client.listTools()
-    expect(tools.tools.map((tool) => tool.name).sort()).toEqual(['delegate_task', 'get_task_result', 'list_agents'])
+    expect(tools.tools.map((tool) => tool.name).sort()).toEqual(['delegate_task', 'get_status', 'get_task_result', 'list_agents'])
   })
 
   it('lists only allowlisted agents and rejects delegate_task for non-allowlisted agents', async () => {
@@ -484,5 +484,625 @@ describe('dispatch MCP HTTP server', () => {
     expect((await fetch(`${server.localUrl}/api/tasks/missing-id`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(404)
     expect((await fetch(`${server.localUrl}/api/tasks/%E0%A4%A`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(400)
     expect((await fetch(`${server.localUrl}/api/tasks/a/b`, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(404)
+  })
+
+  it('enforces category policies, auditing, and mid-flight revocation on REST endpoints', async () => {
+    const token = generateDispatchToken()
+    const tokenHash = hashDispatchToken(token)
+    let active = true
+    let releaseTask!: (value: string) => void
+    const auditEntries: Array<Record<string, unknown>> = []
+    let sendPolicy: 'allow' | 'deny' = 'deny'
+
+    server = await startDispatchMcpServer({
+      authenticate: (header) => {
+        const raw = typeof header === 'string' ? header.replace(/^Bearer\s+/i, '') : ''
+        if (hashDispatchToken(raw) !== tokenHash) return { status: 'unauthorized' }
+        if (!active) return { status: 'revoked', tokenId: 'tok_rest', tokenLabel: 'REST Client' }
+        return {
+          status: 'ok',
+          caller: {
+            tokenId: 'tok_rest',
+            credentialId: tokenHash,
+            tokenLabel: 'REST Client',
+            kind: 'named',
+            allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+          }
+        }
+      },
+      isCallerActive: (_id, credId) => active && credId === tokenHash,
+      getCallerScope: (_id, credId) =>
+        active && credId === tokenHash ? [{ accountId: 'acc-1', agentId: 'agent-research' }] : undefined,
+      getPolicy: (category) => (category === 'send' ? sendPolicy : 'allow'),
+      onAudit: (entry) => auditEntries.push(entry as unknown as Record<string, unknown>),
+      listAgents: async () => [{ ...ALL_AGENTS[0]!, platform: 'grok' }],
+      runTask: () => new Promise<string>((resolve) => { releaseTask = resolve })
+    })
+
+    const denied = await fetch(`${server.localUrl}/api/tasks`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent_id: 'acc-1:agent-research', task: 'blocked by policy' })
+    })
+    expect(denied.status).toBe(403)
+    expect(await denied.json()).toMatchObject({ error: 'policy_denied' })
+    expect(auditEntries.some((entry) => entry['tool'] === 'delegate_task' && entry['decision'] === 'denied')).toBe(true)
+
+    sendPolicy = 'allow'
+    const pending = fetch(`${server.localUrl}/api/tasks`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent_id: 'acc-1:agent-research', task: 'revoked mid-run' })
+    })
+    await vi.waitFor(() => expect(releaseTask).toBeDefined())
+    active = false
+    server.abortToken(tokenHash)
+    releaseTask('late rest reply')
+    const revokedRes = await pending
+    expect(revokedRes.status).toBe(401)
+    expect(await revokedRes.json()).toMatchObject({ error: 'token_revoked' })
+  })
+
+  it('serves unauthenticated GET/HEAD /healthz without triggering onActivity, binds fixed ports, and rejects EADDRINUSE', async () => {
+    const token = generateDispatchToken()
+    const onActivity = vi.fn()
+    const probe = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [],
+      listAgents: async () => [],
+      runTask: async () => 'ok',
+      host: '0.0.0.0',
+      port: 0,
+      onActivity
+    })
+    const fixedPort = probe.port
+    expect(probe.localUrl).toBe(`http://127.0.0.1:${fixedPort}`)
+    try {
+      await expect(
+        startDispatchMcpServer({
+          getTokenHash: () => hashDispatchToken(token),
+          getAllowlist: () => [],
+          listAgents: async () => [],
+          runTask: async () => 'ok',
+          host: '0.0.0.0',
+          port: fixedPort
+        })
+      ).rejects.toMatchObject({ code: 'EADDRINUSE' })
+    } finally {
+      await probe.close()
+    }
+
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [],
+      listAgents: async () => [],
+      runTask: async () => 'ok',
+      host: '127.0.0.1',
+      port: fixedPort,
+      onActivity
+    })
+    expect(server.port).toBe(fixedPort)
+    expect(server.healthUrl).toBe(`http://127.0.0.1:${fixedPort}/healthz`)
+
+    const res = await fetch(server.healthUrl)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body['ok']).toBe(true)
+    expect(body['service']).toBe('botark-dispatch')
+    expect(typeof body['uptime_ms']).toBe('number')
+    expect(body['in_flight']).toBe(0)
+    expect(JSON.stringify(body)).not.toContain(token)
+
+    const headRes = await fetch(server.healthUrl, { method: 'HEAD' })
+    expect(headRes.status).toBe(200)
+
+    const postRes = await fetch(server.healthUrl, { method: 'POST' })
+    expect(postRes.status).toBe(405)
+    expect(postRes.headers.get('allow')).toBe('GET, HEAD')
+
+    expect(onActivity).not.toHaveBeenCalled()
+  })
+
+  it('serves concurrent stateless tools/list and tools/call POSTs with identical schemas and isolated responses', async () => {
+    const token = generateDispatchToken()
+    server = await startDispatchMcpServer({
+      getTokenHash: () => hashDispatchToken(token),
+      getAllowlist: () => [{ accountId: 'acc-1', agentId: 'agent-research' }],
+      listAgents: async () => ALL_AGENTS.slice(0, 1),
+      runTask: async (_target, task) => `done:${task}`
+    })
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream'
+    }
+    const responses = await Promise.all(
+      Array.from({ length: 30 }, (_, i) => {
+        const body = i % 3 === 0
+          ? { jsonrpc: '2.0', id: i, method: 'tools/list', params: {} }
+          : i % 3 === 1
+            ? { jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'list_agents', arguments: {} } }
+            : { jsonrpc: '2.0', id: i, method: 'tools/call', params: { name: 'delegate_task', arguments: { agent_id: 'acc-1:agent-research', task: `t${i}` } } }
+        return fetch(server!.mcpUrl, { method: 'POST', headers, body: JSON.stringify(body) })
+          .then(async (r) => ({ status: r.status, json: await r.json() as { id: number; result: Record<string, unknown> } }))
+      })
+    )
+    for (let i = 0; i < responses.length; i++) {
+      const res = responses[i]!
+      expect(res.status).toBe(200)
+      expect(res.json.id).toBe(i)
+      if (i % 3 === 0) {
+        expect((res.json.result['tools'] as Array<{ name: string }>).map((t) => t.name)).toEqual([
+          'list_agents',
+          'delegate_task',
+          'get_task_result',
+          'get_status'
+        ])
+      } else if (i % 3 === 1) {
+        const content = res.json.result['content'] as Array<{ text: string }>
+        expect(JSON.parse(content[0]!.text)).toEqual({
+          agents: [{ id: 'acc-1:agent-research', name: 'Research Bot', description: 'Finds and summarizes sources' }]
+        })
+      } else {
+        const content = res.json.result['content'] as Array<{ text: string }>
+        expect(JSON.parse(content[0]!.text)).toMatchObject({ status: 'completed', result: `done:t${i}` })
+      }
+    }
+  })
+
+  describe('category policies, scoped tokens, revocation & audit log', () => {
+    it('enforces allow/ask/deny per category and hard-denies credentials/payment tools', async () => {
+      const token = generateDispatchToken()
+      const runTask = vi.fn(async () => 'ok')
+      const requestApproval = vi.fn<NonNullable<Parameters<typeof startDispatchMcpServer>[0]['requestApproval']>>(
+        async () => 'approved'
+      )
+      const audit: Array<Record<string, unknown>> = []
+      let policies: DispatchCategoryPolicies = {
+        read: 'allow',
+        send: 'ask',
+        manage: 'deny',
+        file: 'deny',
+        credentials: 'deny',
+        payment: 'deny'
+      }
+
+      server = await startDispatchMcpServer({
+        authenticate: () => ({
+          status: 'ok',
+          caller: {
+            tokenId: 'tok_test',
+            tokenLabel: 'Test Caller',
+            kind: 'named',
+            allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+          }
+        }),
+        getPolicy: (category) => policies[category],
+        listAgents: async (targets) => ALL_AGENTS.filter((a) => targets.some((t) => t.accountId === a.accountId && t.agentId === a.agentId)),
+        runTask,
+        requestApproval,
+        onAudit: (entry) => audit.push(entry as unknown as Record<string, unknown>)
+      })
+
+      const client = await connectClient(server.mcpUrl, token)
+      expect(parseToolJson(await client.callTool({ name: 'get_status', arguments: {} }))['ok']).toBe(true)
+      expect(parseToolJson(await client.callTool({ name: 'list_agents', arguments: {} }))).toHaveProperty('agents')
+
+      const sent = await client.callTool({
+        name: 'delegate_task',
+        arguments: { agent_id: 'acc-1:agent-research', task: 'Summarize AI news' }
+      })
+      expect(sent.isError).toBeFalsy()
+      expect(requestApproval).toHaveBeenCalledTimes(1)
+      expect(requestApproval.mock.calls[0]![0]).toMatchObject({
+        tokenId: 'tok_test',
+        tokenLabel: 'Test Caller',
+        category: 'send',
+        agentName: 'Research Bot',
+        summary: 'Summarize AI news'
+      })
+
+      for (const [tool, expectedCategory] of [
+        ['create_bot', 'manage'],
+        ['read_file', 'file'],
+        ['get_credentials', 'credentials'],
+        ['pay_invoice', 'payment']
+      ] as const) {
+        const blocked = await client.callTool({ name: tool, arguments: {} })
+        expect(blocked.isError).toBe(true)
+        expect(parseToolJson(blocked)['error']).toBe('policy_denied')
+        expect(audit.some((e) => e['tool'] === tool && e['category'] === expectedCategory && e['decision'] === 'denied')).toBe(true)
+      }
+
+      // Immediate policy change: read=deny blocks list_agents right away; send=allow skips approval.
+      policies = { ...policies, read: 'deny', send: 'allow' }
+      const readDenied = await client.callTool({ name: 'list_agents', arguments: {} })
+      expect(readDenied.isError).toBe(true)
+      expect(parseToolJson(readDenied)['error']).toBe('policy_denied')
+
+      const directSend = await client.callTool({
+        name: 'delegate_task',
+        arguments: { agent_id: 'acc-1:agent-research', task: 'Now allowed directly' }
+      })
+      expect(directSend.isError).toBeFalsy()
+      expect(requestApproval).toHaveBeenCalledTimes(1)
+      expect(runTask).toHaveBeenCalledTimes(2)
+    })
+
+    it('isolates scoped tokens (list_agents, delegate_task, get_task_result) and audits out_of_scope', async () => {
+      const tokenA = generateDispatchToken()
+      const tokenB = generateDispatchToken()
+      const hashA = hashDispatchToken(tokenA)
+      const audit: Array<Record<string, unknown>> = []
+      let finish!: (v: string) => void
+      const gate = new Promise<string>((resolve) => { finish = resolve })
+
+      server = await startDispatchMcpServer({
+        authenticate: (header) => {
+          const raw = typeof header === 'string' ? header.replace(/^Bearer\s+/i, '') : ''
+          const h = hashDispatchToken(raw)
+          if (h === hashA) {
+            return {
+              status: 'ok',
+              caller: {
+                tokenId: 'tok_a',
+                tokenLabel: 'Token A',
+                kind: 'named',
+                allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+              }
+            }
+          }
+          return {
+            status: 'ok',
+            caller: {
+              tokenId: 'tok_b',
+              tokenLabel: 'Token B',
+              kind: 'named',
+              allowedTargets: [{ accountId: 'acc-2', agentId: 'agent-writer' }]
+            }
+          }
+        },
+        getPolicy: () => 'allow',
+        listAgents: async (targets) => ALL_AGENTS.filter((a) => targets.some((t) => `${t.accountId}:${t.agentId}` === a.id)),
+        runTask: () => gate,
+        defaultWaitMs: 20,
+        onAudit: (entry) => audit.push(entry as unknown as Record<string, unknown>)
+      })
+
+      const clientA = await connectClient(server.mcpUrl, tokenA)
+      const clientB = await connectClient(server.mcpUrl, tokenB)
+      expect(parseToolJson(await clientA.callTool({ name: 'list_agents', arguments: {} }))).toEqual({
+        agents: [{ id: 'acc-1:agent-research', name: 'Research Bot', description: 'Finds and summarizes sources' }]
+      })
+      expect(parseToolJson(await clientB.callTool({ name: 'list_agents', arguments: {} }))).toEqual({
+        agents: [{ id: 'acc-2:agent-writer', name: 'Writer Bot', description: 'Drafts documents' }]
+      })
+
+      const crossSend = await clientB.callTool({
+        name: 'delegate_task',
+        arguments: { agent_id: 'acc-1:agent-research', task: 'Steal research' }
+      })
+      expect(crossSend.isError).toBe(true)
+      expect(parseToolJson(crossSend)['error']).toBe('agent_not_allowed')
+
+      const started = parseToolJson(
+        await clientA.callTool({
+          name: 'delegate_task',
+          arguments: { agent_id: 'acc-1:agent-research', task: 'Private research' }
+        })
+      )
+      const taskId = started['task_id'] as string
+      const crossRead = parseToolJson(await clientB.callTool({ name: 'get_task_result', arguments: { task_id: taskId } }))
+      expect(crossRead['status']).toBe('not_found')
+      expect(audit.some((e) => e['tokenId'] === 'tok_b' && e['decision'] === 'out_of_scope')).toBe(true)
+
+      finish('secret result')
+      await vi.waitFor(async () => {
+        const own = parseToolJson(await clientA.callTool({ name: 'get_task_result', arguments: { task_id: taskId } }))
+        expect(own['status']).toBe('completed')
+      })
+    })
+
+    it('re-checks token revocation and policy after an ask approval resolves', async () => {
+      const token = generateDispatchToken()
+      let revoked = false
+      let policy: 'allow' | 'ask' | 'deny' = 'ask'
+      let resolveApproval!: (v: 'approved' | 'denied' | 'timeout') => void
+      const runTask = vi.fn(async () => 'done')
+      const audit: Array<Record<string, unknown>> = []
+
+      server = await startDispatchMcpServer({
+        authenticate: () =>
+          revoked
+            ? { status: 'revoked', tokenId: 'tok_r', tokenLabel: 'Revoked' }
+            : {
+                status: 'ok',
+                caller: {
+                  tokenId: 'tok_r',
+                  tokenLabel: 'Revoked',
+                  kind: 'named',
+                  allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+                }
+              },
+        isCallerActive: () => !revoked,
+        getPolicy: () => policy,
+        listAgents: async () => ALL_AGENTS.slice(0, 1),
+        runTask,
+        requestApproval: () => new Promise((resolve) => { resolveApproval = resolve }),
+        onAudit: (entry) => audit.push(entry as unknown as Record<string, unknown>)
+      })
+
+      const client = await connectClient(server.mcpUrl, token)
+      const pending = client.callTool({
+        name: 'delegate_task',
+        arguments: { agent_id: 'acc-1:agent-research', task: 'Waiting for approval' }
+      }).catch(() => undefined)
+      await vi.waitFor(() => expect(resolveApproval).toBeDefined())
+
+      revoked = true
+      resolveApproval('approved')
+      const res = await pending
+      expect(runTask).not.toHaveBeenCalled()
+      if (res) expect(parseToolJson(res)['error']).toBe('token_revoked')
+      expect(audit.some((e) => e['decision'] === 'revoked')).toBe(true)
+
+      const after = await fetch(server.mcpUrl, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: '{}'
+      })
+      expect(after.status).toBe(401)
+      expect(await after.json()).toMatchObject({ error: 'token_revoked' })
+    })
+
+    it('routes read=ask tools (list_agents, get_status, get_task_result) through approval with honest audit entries and no result leak on cards', async () => {
+      const token = generateDispatchToken()
+      const approvals: Array<{ tool: string; category: string; summary: string }> = []
+      const pendingResolvers: Array<(r: 'approved' | 'denied' | 'timeout') => void> = []
+      const audit: Array<Record<string, unknown>> = []
+
+      server = await startDispatchMcpServer({
+        authenticate: () => ({
+          status: 'ok',
+          caller: {
+            tokenId: 'tok_read',
+            tokenLabel: 'Read Caller',
+            kind: 'named',
+            allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+          }
+        }),
+        getPolicy: (category) => (category === 'read' ? 'ask' : 'allow'),
+        listAgents: async () => ALL_AGENTS.slice(0, 1),
+        runTask: async () => 'PRIVATE_TASK_RESULT_BODY',
+        requestApproval: (req) => {
+          approvals.push({ tool: req.tool, category: req.category, summary: req.summary })
+          return new Promise((resolve) => { pendingResolvers.push(resolve) })
+        },
+        onAudit: (entry) => audit.push(entry as unknown as Record<string, unknown>)
+      })
+
+      const callRaw = (name: string, args: Record<string, unknown>) =>
+        fetch(server!.mcpUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream'
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+        }).then(async (r) => (await r.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } })
+
+      // list_agents denied under read=ask
+      const listPromise = callRaw('list_agents', {})
+      await vi.waitFor(() => expect(pendingResolvers).toHaveLength(1))
+      expect(approvals[0]).toMatchObject({ tool: 'list_agents', category: 'read' })
+      pendingResolvers[0]!('denied')
+      const listDenied = await listPromise
+      expect(listDenied.result.isError).toBe(true)
+      expect(parseToolJson(listDenied.result as never)['error']).toBe('declined')
+      expect(audit.find((e) => e['tool'] === 'list_agents')).toMatchObject({ decision: 'denied', errorCategory: 'declined' })
+
+      // get_status timeout under read=ask
+      const statusPromise = callRaw('get_status', {})
+      await vi.waitFor(() => expect(pendingResolvers).toHaveLength(2))
+      expect(approvals[1]).toMatchObject({ tool: 'get_status', category: 'read' })
+      pendingResolvers[1]!('timeout')
+      const statusTimeout = await statusPromise
+      expect(statusTimeout.result.isError).toBe(true)
+      expect(parseToolJson(statusTimeout.result as never)['error']).toBe('approval_timeout')
+      expect(audit.find((e) => e['tool'] === 'get_status')).toMatchObject({ decision: 'timeout', errorCategory: 'timeout' })
+
+      // Create a completed task (send=allow), then poll get_task_result under read=ask.
+      const started = await callRaw('delegate_task', { agent_id: 'acc-1:agent-research', task: 'Do work' })
+      const taskId = parseToolJson(started.result as never)['task_id'] as string
+      const resultPromise = callRaw('get_task_result', { task_id: taskId })
+      await vi.waitFor(() => expect(pendingResolvers).toHaveLength(3))
+      expect(approvals[2]).toMatchObject({ tool: 'get_task_result', category: 'read' })
+      expect(JSON.stringify(approvals[2])).not.toContain('PRIVATE_TASK_RESULT_BODY')
+      pendingResolvers[2]!('approved')
+      const resultOk = await resultPromise
+      expect(resultOk.result.isError).toBeFalsy()
+      expect(parseToolJson(resultOk.result as never)['result']).toBe('PRIVATE_TASK_RESULT_BODY')
+      expect(audit.find((e) => e['tool'] === 'get_task_result')).toMatchObject({ decision: 'approved', outcome: 'ok' })
+    })
+
+    it('re-resolves live caller scope after approval so narrowing allowlist mid-approval fails closed', async () => {
+      const token = generateDispatchToken()
+      let liveScope = [{ accountId: 'acc-1', agentId: 'agent-research' }]
+      let resolveApproval!: (r: 'approved' | 'denied' | 'timeout') => void
+      const runTask = vi.fn(async () => 'should not run')
+      const audit: Array<Record<string, unknown>> = []
+
+      server = await startDispatchMcpServer({
+        authenticate: () => ({
+          status: 'ok',
+          caller: {
+            tokenId: 'tok_scope',
+            tokenLabel: 'Scoped',
+            kind: 'named',
+            allowedTargets: [...liveScope]
+          }
+        }),
+        getCallerScope: () => liveScope,
+        getPolicy: (category) => (category === 'send' ? 'ask' : 'allow'),
+        listAgents: async (targets) => ALL_AGENTS.filter((a) => targets.some((t) => `${t.accountId}:${t.agentId}` === a.id)),
+        runTask,
+        requestApproval: () => new Promise((resolve) => { resolveApproval = resolve }),
+        onAudit: (entry) => audit.push(entry as unknown as Record<string, unknown>)
+      })
+
+      const client = await connectClient(server.mcpUrl, token)
+      const pending = client.callTool({
+        name: 'delegate_task',
+        arguments: { agent_id: 'acc-1:agent-research', task: 'Run on soon-to-be-removed agent' }
+      })
+      await vi.waitFor(() => expect(resolveApproval).toBeDefined())
+
+      // Global allowlist removes the agent while the approval card is pending.
+      liveScope = []
+      resolveApproval('approved')
+      const res = await pending
+      expect(res.isError).toBe(true)
+      expect(parseToolJson(res)['error']).toBe('agent_not_allowed')
+      expect(runTask).not.toHaveBeenCalled()
+      expect(audit.some((e) => e['decision'] === 'out_of_scope' && e['tool'] === 'delegate_task')).toBe(true)
+    })
+
+    it('aborts in-flight executions on abortToken and returns HTTP 401 instead of a 200 result', async () => {
+      const token = generateDispatchToken()
+      let active = true
+      let observedSignal: AbortSignal | undefined
+      let finishLate!: (v: string) => void
+      const audit: Array<Record<string, unknown>> = []
+
+      server = await startDispatchMcpServer({
+        authenticate: () => ({
+          status: 'ok',
+          caller: {
+            tokenId: 'tok_inflight',
+            tokenLabel: 'In Flight',
+            kind: 'named',
+            allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+          }
+        }),
+        isCallerActive: () => active,
+        getPolicy: () => 'allow',
+        listAgents: async () => ALL_AGENTS.slice(0, 1),
+        runTask: (_target, _task, signal) => {
+          observedSignal = signal
+          return new Promise<string>((resolve) => { finishLate = resolve })
+        },
+        onAudit: (entry) => audit.push(entry as unknown as Record<string, unknown>)
+      })
+
+      const pending = fetch(server.mcpUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'delegate_task', arguments: { agent_id: 'acc-1:agent-research', task: 'Long task' } }
+        })
+      })
+      await vi.waitFor(() => expect(observedSignal).toBeDefined())
+      expect(observedSignal!.aborted).toBe(false)
+
+      active = false
+      server.abortToken('tok_inflight')
+      expect(observedSignal!.aborted).toBe(true)
+      finishLate('LATE_SECRET_RESULT')
+
+      const res = await pending
+      expect(res.status).toBe(401)
+      const body = await res.json() as Record<string, unknown>
+      expect(body['error']).toBe('token_revoked')
+      expect(JSON.stringify(body)).not.toContain('LATE_SECRET_RESULT')
+      expect(audit.some((e) => e['tokenId'] === 'tok_inflight' && e['decision'] === 'revoked')).toBe(true)
+    })
+
+    it('keys revocation and task ownership by credentialId so aborting an old credential never poisons its replacement on the same slot id', async () => {
+      const tokenOld = generateDispatchToken()
+      const tokenNew = generateDispatchToken()
+      const hashOld = hashDispatchToken(tokenOld)
+      const hashNew = hashDispatchToken(tokenNew)
+      let releaseOld!: (v: string) => void
+      let oldActive = true
+
+      server = await startDispatchMcpServer({
+        authenticate: (header) => {
+          const raw = typeof header === 'string' ? header.replace(/^Bearer\s+/i, '') : ''
+          const hash = hashDispatchToken(raw)
+          if (hash === hashOld) {
+            return {
+              status: 'ok',
+              caller: {
+                tokenId: 'default',
+                credentialId: hashOld,
+                tokenLabel: 'Default',
+                kind: 'default',
+                allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+              }
+            }
+          }
+          if (hash === hashNew) {
+            return {
+              status: 'ok',
+              caller: {
+                tokenId: 'default',
+                credentialId: hashNew,
+                tokenLabel: 'Default',
+                kind: 'default',
+                allowedTargets: [{ accountId: 'acc-1', agentId: 'agent-research' }]
+              }
+            }
+          }
+          return { status: 'revoked', tokenId: 'default', tokenLabel: 'Default' }
+        },
+        isCallerActive: (_tokenId, credentialId) =>
+          credentialId === hashNew || (credentialId === hashOld && oldActive),
+        getCallerScope: (_tokenId, credentialId) =>
+          credentialId === hashNew || (credentialId === hashOld && oldActive)
+            ? [{ accountId: 'acc-1', agentId: 'agent-research' }]
+            : undefined,
+        getPolicy: () => 'allow',
+        listAgents: async () => ALL_AGENTS.slice(0, 1),
+        runTask: (_target, task) =>
+          task === 'old'
+            ? new Promise<string>((resolve) => { releaseOld = resolve })
+            : Promise.resolve(`ok:${task}`)
+      })
+
+      const callRaw = (bearer: string, name: string, args: Record<string, unknown>) =>
+        fetch(server!.mcpUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${bearer}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream'
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })
+        })
+
+      const oldPending = callRaw(tokenOld, 'delegate_task', { agent_id: 'acc-1:agent-research', task: 'old' })
+      await vi.waitFor(() => expect(releaseOld).toBeDefined())
+      oldActive = false
+      server.abortToken(hashOld)
+      releaseOld('late')
+      expect((await oldPending).status).toBe(401)
+
+      // Replacement credential reusing tokenId 'default' works immediately.
+      const newList = await callRaw(tokenNew, 'list_agents', {})
+      expect(newList.status).toBe(200)
+      const newTaskRes = await callRaw(tokenNew, 'delegate_task', { agent_id: 'acc-1:agent-research', task: 'new' })
+      expect(newTaskRes.status).toBe(200)
+      const newTaskJson = await newTaskRes.json() as { result: { isError?: boolean; content: Array<{ text: string }> } }
+      expect(newTaskJson.result.isError).toBeFalsy()
+      expect(parseToolJson(newTaskJson.result as never)['result']).toBe('ok:new')
+    })
   })
 })

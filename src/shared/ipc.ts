@@ -368,6 +368,7 @@ export type MuseMainEvent =
       messageId: string
       text: string
       done: boolean
+      spontaneous?: boolean
       widgets?: MuseOptionWidgetView[]
       richWidgets?: MuseRichWidgetView[]
       tools?: MuseToolCallView[]
@@ -928,6 +929,18 @@ export type GrokRpcResponse =
   | { ok: true; data: unknown }
   | { ok: false; status: number; code?: string; message: string; body?: string }
 
+
+export const TODAY_CHANNELS = {
+  authStatus: 'bothub:today:auth-status',
+  listAccounts: 'bothub:today:list-accounts',
+  importCredentials: 'bothub:today:import-credentials',
+  clearAuth: 'bothub:today:clear-auth',
+  sendMessage: 'bothub:today:send-message',
+  messages: 'bothub:today:messages',
+  rpc: 'bothub:today:rpc',
+  openLogin: 'bothub:today:open-login',
+  cancelLogin: 'bothub:today:cancel-login'
+} as const
 
 export const HARK_CHANNELS = {
   openLogin: 'bothub:hark:open-login',
@@ -1543,7 +1556,7 @@ export interface SecurityStoreAudit {
 
 export interface SecurityAccountAudit {
   accountId: string
-  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'orca'
+  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'qwen' | 'doubao' | 'orca' | 'today'
   partition: string
   transportProtocol: string
   credentialIsolation: string
@@ -1570,7 +1583,7 @@ export interface SecurityVaultStatus {
 
 export interface VaultStatusRequest {
   accountId?: string
-  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'orca'
+  platformId?: 'meta-muse' | 'grok' | 'hark' | 'dot' | 'hermes' | 'antigravity' | 'cue' | 'ds-bot' | 'gemini' | 'gemini-web' | 'qwen' | 'doubao' | 'orca' | 'today'
 }
 
 export const CUE_CHANNELS = {
@@ -1878,6 +1891,7 @@ export const DS_BOT_CHANNELS = {
   listAccounts: 'bothub:dsbot:list-accounts',
   clearAuth: 'bothub:dsbot:clear-auth',
   rpc: 'bothub:dsbot:rpc',
+  secretWrite: 'bothub:dsbot:secret-write',
   event: 'bothub:dsbot:event'
 } as const
 
@@ -2042,6 +2056,82 @@ export interface DsBotHistoryMessage {
   media?: MuseMediaPartView[]
 }
 
+export type DsBotSecretDelivery = 'vault' | 'ref' | 'file'
+export type DsBotSecretRequestKind = 'fill' | 'allow'
+export type DsBotSecretRequestStatus = 'pending' | 'saved' | 'allowed' | 'canceled' | 'expired'
+export type DsBotSecretScopeChoice = 'all' | 'bot'
+
+export interface DsBotSecretRequestView {
+  id: string
+  accountId: string
+  /** Raw DS Bot bot id. */
+  botId: string
+  /** Prefixed BotArk agent id (`bot:<rawId>`). */
+  agentId: string
+  botName: string
+  callId?: string
+  rootCallId?: string
+  sessionId?: string
+  roomId?: string
+  roomName?: string
+  name: string
+  purpose?: string
+  kind: DsBotSecretRequestKind
+  delivery: DsBotSecretDelivery
+  status: DsBotSecretRequestStatus
+  scope?: 'all' | string[]
+  askedAt?: number
+  settledAt?: number
+  expiresAt?: number
+}
+
+/** Metadata only — never carries a secret value. */
+export interface DsBotSecretMetadataView {
+  name: string
+  purpose?: string
+  scope: 'all' | string[]
+  kind?: 'external'
+  providerId?: string
+  reference?: string
+  externalStatus?: 'pending' | 'ready' | 'error'
+  externalError?: string
+  createdAt?: number
+  updatedAt?: number
+  lastUsedAt?: number
+}
+
+export interface DsBotSecretsView {
+  accountId: string
+  supported: boolean
+  readOnly: boolean
+  locked: boolean
+  lockReason?: string
+  secretShellMode: 'env' | 'file'
+  requests: DsBotSecretRequestView[]
+  secrets: DsBotSecretMetadataView[]
+  updatedAtMs: number
+}
+
+export type DsBotSecretWriteRequest =
+  | { accountId: string; op: 'fill'; requestId: string; value: string; scope?: DsBotSecretScopeChoice }
+  | { accountId: string; op: 'fillReference'; requestId: string; reference: string; scope?: DsBotSecretScopeChoice }
+  | { accountId: string; op: 'allow'; requestId: string }
+  | { accountId: string; op: 'cancel'; requestId: string }
+
+export type DsBotSecretWriteErrorCode =
+  | 'invalid_value'
+  | 'unknown_request'
+  | 'already_settled'
+  | 'expired'
+  | 'locked'
+  | 'unsupported'
+  | 'unavailable'
+  | 'failed'
+
+export type DsBotSecretWriteResponse =
+  | { ok: true; status: DsBotSecretRequestStatus; snapshot: DsBotSecretsView }
+  | { ok: false; code: DsBotSecretWriteErrorCode; message: string }
+
 export type DsBotMainEvent =
   | { type: 'accepted'; accountId: string; requestId: string; agentId?: string }
   | {
@@ -2089,9 +2179,15 @@ export type DsBotMainEvent =
       pending: DsBotApprovalView[]
       questions?: DsBotQuestionView[]
     }
+  | {
+      type: 'secrets'
+      accountId: string
+      snapshot: DsBotSecretsView
+    }
 
 export type DsBotRpcRequest =
   | { accountId: string; op: 'listTargets' }
+  | { accountId: string; op: 'listSecrets' }
   | { accountId: string; op: 'getState' }
   | { accountId: string; op: 'listModels' }
   | { accountId: string; op: 'getHistory'; agentId: string }
@@ -2149,6 +2245,40 @@ export const GEMINI_CHANNELS = {
   event: 'bothub:gemini:event'
 } as const
 
+export const QWEN_CHANNELS = {
+  config: 'bothub:qwen:config',
+  configure: 'bothub:qwen:configure',
+  verifyAndListModels: 'bothub:qwen:verifyAndListModels',
+  listAccounts: 'bothub:qwen:listAccounts',
+  clearAuth: 'bothub:qwen:clearAuth',
+  createSession: 'bothub:qwen:createSession',
+  listSessions: 'bothub:qwen:listSessions',
+  clearHistory: 'bothub:qwen:clearHistory',
+  getHistory: 'bothub:qwen:getHistory',
+  renameSession: 'bothub:qwen:renameSession',
+  deleteSession: 'bothub:qwen:deleteSession',
+  streamChat: 'bothub:qwen:streamChat',
+  cancelChat: 'bothub:qwen:cancelChat',
+  event: 'bothub:qwen:event'
+} as const
+
+export const DOUBAO_CHANNELS = {
+  config: 'bothub:doubao:config',
+  configure: 'bothub:doubao:configure',
+  verifyAndListModels: 'bothub:doubao:verifyAndListModels',
+  listAccounts: 'bothub:doubao:listAccounts',
+  clearAuth: 'bothub:doubao:clearAuth',
+  createSession: 'bothub:doubao:createSession',
+  listSessions: 'bothub:doubao:listSessions',
+  clearHistory: 'bothub:doubao:clearHistory',
+  getHistory: 'bothub:doubao:getHistory',
+  renameSession: 'bothub:doubao:renameSession',
+  deleteSession: 'bothub:doubao:deleteSession',
+  streamChat: 'bothub:doubao:streamChat',
+  cancelChat: 'bothub:doubao:cancelChat',
+  event: 'bothub:doubao:event'
+} as const
+
 export const GEMINI_WEB_CHANNELS = {
   openLogin: 'bothub:gemini-web:open-login',
   cancelLogin: 'bothub:gemini-web:cancel-login',
@@ -2183,18 +2313,26 @@ export interface GeminiWebAuthStatus {
   error?: string
 }
 
+export interface GeminiWebSendAttachment {
+  name: string
+  mimeType: string
+  size: number
+  dataBase64?: string
+}
+
 export interface GeminiWebSendRequest {
   accountId: string
   conversationId: string
   sessionId?: string
   text: string
+  attachments?: GeminiWebSendAttachment[]
   clientMessageId?: string
   gemId?: string
 }
 
 export type GeminiWebSendResponse =
   | { ok: true; sessionId: string; messageId: string }
-  | { ok: false; status: number; message: string }
+  | { ok: false; status: number; message: string; code?: string }
 
 export interface GeminiWebRpcRequest {
   accountId: string

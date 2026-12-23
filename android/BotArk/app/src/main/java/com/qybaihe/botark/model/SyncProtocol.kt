@@ -1,5 +1,6 @@
 package com.qybaihe.botark.model
 
+import com.qybaihe.botark.tr
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -35,13 +36,34 @@ enum class PlatformId(
     CUE("cue", "Cue (Manus)", "Cue"),
 
     @SerialName("orca")
-    ORCA("orca", "Orca", "Orca");
+    ORCA("orca", "Orca", "Orca"),
+
+    /** DeepSeek Harness (`ds-bot`), emitted by BotArk Desktop mobile snapshots (no standalone web login). */
+    @SerialName("ds-bot")
+    DS_BOT("ds-bot", "Deepseek Harness", "DSH"),
+
+    /** Today (`today`), emitted by BotArk Desktop v0.23+ mobile snapshots. */
+    @SerialName("today")
+    TODAY("today", "Today", "Today"),
+
+    /**
+     * Gemini / Gemini Web (`gemini`, `gemini-web`): desktop snapshots omit these
+     * from companion sync today, but standalone web login and forward-compatible
+     * snapshot decoding still need the wire IDs.
+     */
+    @SerialName("gemini")
+    GEMINI("gemini", "Gemini", "Gemini"),
+
+    @SerialName("gemini-web")
+    GEMINI_WEB("gemini-web", "Gemini Web", "Gemini");
 
     val supportsQuickNewSession: Boolean
         get() = this == META_MUSE || this == GROK || this == HERMES || this == ANTIGRAVITY
 
+    // Mirrors desktop supportsCollabRooms (src/renderer/src/rooms/model.ts):
+    // Orca and Today are 1-1 only and cannot join collaboration rooms.
     val supportsCollabRooms: Boolean
-        get() = this != ORCA
+        get() = this != ORCA && this != TODAY
 
     val defaultHomeUrl: String
         get() = when (this) {
@@ -53,26 +75,33 @@ enum class PlatformId(
             CUE -> "https://cue.im"
             HERMES -> ""
             ORCA -> "https://orca.dev/docs/bots"
+            DS_BOT -> ""
+            TODAY -> "https://today.ai"
+            GEMINI, GEMINI_WEB -> "https://gemini.google.com"
         }
 
     val standaloneSubtitle: String
         get() = when (this) {
-            ANTIGRAVITY -> "Google 云端 Agent"
-            META_MUSE -> "Meta 个人智能体"
+            ANTIGRAVITY -> tr("Google 云端 Agent")
+            META_MUSE -> tr("Meta 个人智能体")
             GROK -> "xAI Grok"
             DOT -> "OpenAI Dot"
-            HARK -> "Hark 个人助手"
-            CUE -> "Manus Cue 个人智能体"
-            HERMES -> "开源 SSE 网关"
-            ORCA -> "本机 / 配对主机 Orca Bot"
+            HARK -> tr("Hark 个人助手")
+            CUE -> tr("Manus Cue 个人智能体")
+            HERMES -> tr("开源 SSE 网关")
+            ORCA -> tr("本机 / 配对主机 Orca Bot")
+            DS_BOT -> tr("Deepseek Harness")
+            TODAY -> "Today"
+            GEMINI -> "Google Gemini"
+            GEMINI_WEB -> "Gemini Web"
         }
 
     val standaloneTag: String
         get() = when (this) {
-            HERMES -> "原生直连"
+            HERMES -> tr("原生直连")
             // Orca is configured on the desktop and only synced to the phone.
-            ORCA -> "桌面同步"
-            else -> "独立登录"
+            ORCA -> tr("桌面同步")
+            else -> tr("独立登录")
         }
 
     companion object {
@@ -177,6 +206,15 @@ data class SyncedMessage(
 }
 
 @Serializable
+data class SyncedApprovalOptionDetail(
+    val kind: String,
+    val label: String? = null,
+    val labelKind: String? = null,
+    val scope: String? = null,
+    val opensUrl: String? = null
+)
+
+@Serializable
 data class SyncedApproval(
     val id: String,
     val status: String = "pending",
@@ -185,8 +223,114 @@ data class SyncedApproval(
     val approvalType: String? = null,
     val host: String? = null,
     val decisionOptions: List<String>? = null,
-    val reason: String? = null
+    val reason: String? = null,
+    val hasExplicitTitle: Boolean? = null,
+    val decisionOptionDetails: List<SyncedApprovalOptionDetail>? = null,
+    val createdAt: Double? = null,
+    val expiresAt: Double? = null
 )
+
+@Serializable
+data class SyncedDecisionOption(
+    val id: String,
+    val label: String,
+    val style: String? = null,
+    val decision: String? = null,
+    val scope: String? = null,
+    val opensUrl: String? = null,
+    val labelVariant: String? = null,
+    val serviceName: String? = null
+) {
+    val displayLabel: String
+        get() {
+            val kind = decision ?: id
+            return tr(when (kind) {
+                "allow_once", "approve" -> if (label != "Allow once") label else "允许一次"
+                "allow_session" -> if (label != "Allow for this task") label else "本次任务允许"
+                "allow_always" -> when {
+                    labelVariant == "uploads" || label == "Always allow uploads to this site" -> "始终允许上传到此网站"
+                    labelVariant == "site" || (scope == "destination_domain" && label == "Always allow this site") -> "始终允许此网站"
+                    labelVariant == "item" || (scope == "entity" && label == "Always allow for this item") -> "始终允许此项目"
+                    labelVariant == "connector_service" && !serviceName.isNullOrBlank() -> "始终允许所有 $serviceName 操作"
+                    labelVariant == "connector_all" || (scope == "connector_all_actions" && label == "Always allow all connector actions") -> "始终允许所有连接器操作"
+                    labelVariant == "always" -> "始终允许"
+                    label != "Always allow" -> label
+                    else -> "始终允许"
+                }
+                "deny", "reject" -> if (label != "Deny") label else "拒绝"
+                "deny_always" -> if (label != "Always deny") label else "始终拒绝"
+                "confirm" -> if (label != "Confirm") label else "确认"
+                "cancel" -> if (label != "Cancel") label else "取消"
+                else -> label
+            })
+        }
+}
+
+/** Metadata only — describes a DS Bot `request_secret` card; never carries a value. */
+@Serializable
+data class SyncedDecisionSecretInput(
+    val requestId: String,
+    val name: String,
+    val kind: String,
+    val delivery: String,
+    val botName: String,
+    val purpose: String? = null,
+    val minLength: Int = 4,
+    val allowsScope: Boolean = false,
+    val locked: Boolean? = null,
+    val readOnly: Boolean? = null
+) {
+    /** Locked vaults still allow Cancel; only fill/allow/replace require an unlocked writable store. */
+    val canFillOrAllow: Boolean
+        get() = locked != true && readOnly != true
+
+    val canCancel: Boolean
+        get() = readOnly != true
+}
+
+@Serializable
+data class SyncedDecision(
+    val id: String,
+    val source: String,
+    val botId: String? = null,
+    val roomId: String? = null,
+    val accountId: String = "",
+    /** Raw platform wire ID kept as String so internal/future sources never fail decoding. */
+    val platformId: String,
+    val approvalId: String? = null,
+    val title: String,
+    val detail: String? = null,
+    val createdAt: Double = 0.0,
+    val expiresAt: Double? = null,
+    val status: String = "pending",
+    val resolvedOptionId: String? = null,
+    val options: List<SyncedDecisionOption> = emptyList(),
+    val secretInput: SyncedDecisionSecretInput? = null
+) {
+    val platform: PlatformId?
+        get() = PlatformId.entries.firstOrNull { it.wireId == platformId }
+
+    val sourceBadge: String
+        get() = when (source) {
+            "hermes" -> "Hermes"
+            "muse-sentinel" -> "Muse Sentinel"
+            "ds-bot-secret" -> "DS Bot"
+            else -> "BotArk"
+        }
+
+    fun isPending(nowMs: Double = System.currentTimeMillis().toDouble()): Boolean {
+        if (status != "pending") return false
+        val exp = expiresAt
+        return exp == null || exp <= 0.0 || exp > nowMs
+    }
+}
+
+sealed interface DecisionCardFeedback {
+    data class Resolved(val optionLabel: String) : DecisionCardFeedback
+    data object AlreadyResolved : DecisionCardFeedback
+    data object Expired : DecisionCardFeedback
+    data class Failed(val message: String) : DecisionCardFeedback
+}
 
 @Serializable
 data class SyncedRoomMember(
@@ -275,7 +419,8 @@ data class WorkspaceSnapshot(
     val accounts: Map<String, SyncedAccount> = emptyMap(),
     val messages: Map<String, List<SyncedMessage>> = emptyMap(),
     val approvals: Map<String, List<SyncedApproval>> = emptyMap(),
-    val rooms: List<SyncedRoom> = emptyList()
+    val rooms: List<SyncedRoom> = emptyList(),
+    val decisions: List<SyncedDecision>? = null
 ) {
     companion object {
         val EMPTY = WorkspaceSnapshot()
@@ -321,6 +466,8 @@ data class DirectHermesCredential(
 )
 
 const val MOBILE_CAP_ROOM_CREATE = "room-create-v1"
+const val MOBILE_CAP_DECISIONS = "decisions-v1"
+const val MOBILE_CAP_SECRET_INPUT = "secret-input-v1"
 
 @Serializable
 data class CreateRoomRequest(
@@ -335,6 +482,7 @@ data class CreateRoomRequest(
         const val MODE_AUTO = "auto"
         const val MODE_MANUAL = "manual"
         const val MIN_MEMBERS = 2
+        // Matches desktop MOBILE_ROOM_MAX_MEMBERS (src/shared/mobileSync.ts).
         const val MAX_MEMBERS = 6
         const val MIN_TURN_LIMIT = 1
         const val MAX_TURN_LIMIT = 24
@@ -386,6 +534,45 @@ data class CreateRoomApiResponse(
     val code: String? = null,
     val message: String? = null
 )
+
+@Serializable
+data class DecideDecisionRequest(
+    val optionId: String,
+    val clientRequestId: String,
+    /** Write-only DS Bot secret value; never persisted on device. */
+    val secretValue: String? = null,
+    val secretScope: String? = null
+)
+
+@Serializable
+data class DecideDecisionApiResponse(
+    val ok: Boolean = false,
+    val decisionId: String? = null,
+    val optionId: String? = null,
+    val status: String? = null,
+    val alreadyResolved: Boolean? = null,
+    val code: String? = null,
+    val message: String? = null
+)
+
+class DecisionRequestTracker {
+    private val idsByTarget = mutableMapOf<String, String>()
+
+    fun clientRequestId(decisionId: String, optionId: String): String {
+        val key = "$decisionId\u001F$optionId"
+        return idsByTarget.getOrPut(key) { newClientRequestId() }
+    }
+
+    fun clear(decisionId: String) {
+        val prefix = "$decisionId\u001F"
+        idsByTarget.keys.removeAll { it.startsWith(prefix) }
+    }
+
+    companion object {
+        fun newClientRequestId(): String =
+            "and_decide_${UUID.randomUUID().toString().replace("-", "")}"
+    }
+}
 
 data class SnapshotFetchResult(
     val snapshot: WorkspaceSnapshot,
@@ -492,6 +679,7 @@ data class MobileWsEnvelope(
     val status: ConnectionStatus? = null,
     val detail: String? = null,
     val pending: List<SyncedApproval>? = null,
+    val decisions: List<SyncedDecision>? = null,
     val capabilities: List<String>? = null
 )
 
@@ -507,9 +695,14 @@ data class PendingApprovalItem(
 sealed interface BridgeConnectionState {
     data object Unpaired : BridgeConnectionState
     data object Connecting : BridgeConnectionState
+    /** HTTP snapshot succeeded, but the live WebSocket handshake is still pending or reconnecting. */
+    data class Syncing(val hostName: String, val activeHost: String) : BridgeConnectionState
     data class Connected(val hostName: String, val activeHost: String) : BridgeConnectionState
     data class Offline(val hostName: String) : BridgeConnectionState
 
     val isBridgeConnected: Boolean
         get() = this is Connected
+
+    val isDesktopReachable: Boolean
+        get() = this is Connected || this is Syncing
 }

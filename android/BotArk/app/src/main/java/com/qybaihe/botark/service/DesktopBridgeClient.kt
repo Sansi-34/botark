@@ -1,8 +1,11 @@
 package com.qybaihe.botark.service
 
+import com.qybaihe.botark.tr
 import android.os.Build
 import com.qybaihe.botark.model.CreateRoomApiResponse
 import com.qybaihe.botark.model.CreateRoomRequest
+import com.qybaihe.botark.model.DecideDecisionApiResponse
+import com.qybaihe.botark.model.DecideDecisionRequest
 import com.qybaihe.botark.model.DirectHermesCredential
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
@@ -81,8 +84,37 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
          * - `orca-platform-v1`: this build can decode Orca bots/accounts/room members.
          * - `room-create-v1`: this build can create collaboration rooms when the
          *   desktop echoes the capability back.
+         * - `decisions-v1`: this build renders unified Decision Inbox quick replies
+         *   when the desktop echoes `decisions-v1`; older desktops use legacy approvals.
          */
-        const val CAPS_QUERY = "caps=orca-platform-v1,room-create-v1"
+        const val CAPS_QUERY = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
+        const val WS_PING_INTERVAL_SECONDS = 15L
+
+        /** Surface-safe close summary: never includes URLs, tokens, or LAN IPs from exception messages. */
+        internal fun describeWebSocketDisconnect(
+            closeCode: Int,
+            closeReason: String? = null,
+            error: Throwable? = null,
+            httpStatus: Int? = null
+        ): String {
+            val label = when (closeCode) {
+                1000 -> " (normal)"
+                1001 -> " (going away)"
+                1002 -> " (protocol error)"
+                1006 -> " (abnormal)"
+                1007 -> " (invalid payload)"
+                1008 -> " (policy violation)"
+                1009 -> " (message too big)"
+                1011 -> " (server error)"
+                4001 -> " (revoked)"
+                else -> ""
+            }
+            val parts = mutableListOf("close=$closeCode$label")
+            if (httpStatus != null) parts.add("HTTP $httpStatus")
+            if (error != null) parts.add(error.javaClass.simpleName)
+            if (closeReason == "Revoked" || closeReason == "client_disconnect") parts.add(closeReason)
+            return parts.joinToString(" · ")
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -91,6 +123,13 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
     private val probeClient = OkHttpClient.Builder()
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(2500, TimeUnit.MILLISECONDS)
+        .build()
+
+    // Dedicated WS client: HTTP readTimeout(30s) must never kill an idle live socket,
+    // and 15s protocol pings align with the desktop heartbeat (#210).
+    internal val wsClient: OkHttpClient = client.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(WS_PING_INTERVAL_SECONDS, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -120,6 +159,10 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         deferred.awaitAll().firstOrNull { it != null }
     }
 
+    // NOTE: the bridge scheme is intentionally always plain http/ws here.
+    // Guessing TLS from the port number was removed at maintainer request;
+    // an explicit scheme from pairing will land in a dedicated PR.
+
     internal fun pairUrl(host: String, port: Int): String =
         "http://$host:$port/api/mobile/v1/pair?$CAPS_QUERY"
 
@@ -132,12 +175,23 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
     internal fun createRoomUrl(desktop: PairedDesktopInfo): String =
         "http://${desktop.activeHost}:${desktop.port}/api/mobile/v1/rooms"
 
+    internal fun decisionUrl(desktop: PairedDesktopInfo, decisionId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/decisions")
+            .addPathSegment(decisionId)
+            .addPathSegment("decide")
+            .build()
+            .toString()
+
     suspend fun pair(
         payload: PairingPayload
     ): Triple<PairedDesktopInfo, WorkspaceSnapshot, List<DirectHermesCredential>> = withContext(Dispatchers.IO) {
         val activeHost = probeBestHost(payload.hosts, payload.port)
             ?: throw DesktopBridgeException(
-                "无法连接电脑端（${payload.hosts.joinToString(", ")}），请确认在同一 Wi-Fi / Tailscale 下"
+                tr("无法连接电脑端（${payload.hosts.joinToString(", ")}），请确认在同一 Wi-Fi / Tailscale 下")
             )
 
         val deviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".trim()
@@ -157,9 +211,9 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         val respBody = client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             val parsed = runCatching { json.decodeFromString<PairApiResponse>(raw) }.getOrNull()
-                ?: throw DesktopBridgeException("电脑端返回数据无效（HTTP ${resp.code}）")
+                ?: throw DesktopBridgeException(tr("电脑端返回数据无效（HTTP ${resp.code}）"))
             if (!resp.isSuccessful || !parsed.ok || parsed.deviceId.isNullOrBlank() || parsed.deviceToken.isNullOrBlank()) {
-                throw DesktopBridgeException(parsed.message ?: "配对失败（HTTP ${resp.code}）")
+                throw DesktopBridgeException(parsed.message?.let { tr(it) } ?: tr("配对失败（HTTP ${resp.code}）"))
             }
             parsed
         }
@@ -196,8 +250,8 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .build()
 
         client.newCall(req).execute().use { resp ->
-            if (resp.code == 401) throw DesktopBridgeException("设备授权已失效，请重新扫码", unauthorized = true)
-            if (!resp.isSuccessful) throw DesktopBridgeException("同步失败（HTTP ${resp.code}）")
+            if (resp.code == 401) throw DesktopBridgeException(tr("设备授权已失效，请重新扫码"), unauthorized = true)
+            if (!resp.isSuccessful) throw DesktopBridgeException(tr("同步失败（HTTP ${resp.code}）"))
             val raw = resp.body?.string().orEmpty()
             val parsed = json.decodeFromString<SnapshotApiResponse>(raw)
             SnapshotFetchResult(
@@ -221,15 +275,15 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
                 attachments = attachments.takeIf { it.isNotEmpty() }
             )
         )
-        return postCommand(desktop, "bots", botId, "send", failure = "发送失败", body = body.toRequestBody(jsonMedia))?.messageId
+        return postCommand(desktop, "bots", botId, "send", failure = tr("发送失败"), body = body.toRequestBody(jsonMedia))?.messageId
     }
 
     suspend fun stopGeneration(desktop: PairedDesktopInfo, botId: String) {
-        postCommand(desktop, "bots", botId, "stop", failure = "停止生成失败")
+        postCommand(desktop, "bots", botId, "stop", failure = tr("停止生成失败"))
     }
 
     suspend fun startNewSession(desktop: PairedDesktopInfo, botId: String) {
-        postCommand(desktop, "bots", botId, "new-session", failure = "新建会话失败")
+        postCommand(desktop, "bots", botId, "new-session", failure = tr("新建会话失败"))
     }
 
     suspend fun sendRoomMessage(
@@ -241,11 +295,11 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         val body = json.encodeToString(
             SendMessageBody(text = text, clientMessageId = clientMessageId)
         )
-        return postCommand(desktop, "rooms", roomId, "send", failure = "发送失败", body = body.toRequestBody(jsonMedia))?.messageId
+        return postCommand(desktop, "rooms", roomId, "send", failure = tr("发送失败"), body = body.toRequestBody(jsonMedia))?.messageId
     }
 
     suspend fun stopRoom(desktop: PairedDesktopInfo, roomId: String) {
-        postCommand(desktop, "rooms", roomId, "stop", failure = "停止协作失败")
+        postCommand(desktop, "rooms", roomId, "stop", failure = tr("停止协作失败"))
     }
 
     suspend fun createRoom(
@@ -259,12 +313,12 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .post(body)
             .build()
         client.newCall(req).execute().use { resp ->
-            if (resp.code == 401) throw DesktopBridgeException("授权已失效", unauthorized = true)
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
             val payload = runCatching {
                 json.decodeFromString<CreateRoomApiResponse>(resp.body?.string().orEmpty())
             }.getOrNull()
             if (!resp.isSuccessful || payload == null || !payload.ok || payload.roomId.isNullOrBlank()) {
-                throw DesktopBridgeException(payload?.message ?: "创建协作群失败（HTTP ${resp.code}）")
+                throw DesktopBridgeException(payload?.message?.let { tr(it) } ?: tr("创建协作群失败（HTTP ${resp.code}）"))
             }
             payload
         }
@@ -280,8 +334,35 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         val body = json.encodeToString(ApprovalDecisionBody(platformId.wireId, decision))
         postCommand(
             desktop, "approvals", accountId, approvalId,
-            failure = "审批提交失败", body = body.toRequestBody(jsonMedia)
+            failure = tr("审批提交失败"), body = body.toRequestBody(jsonMedia)
         )
+    }
+
+    suspend fun decideDecision(
+        desktop: PairedDesktopInfo,
+        decisionId: String,
+        optionId: String,
+        clientRequestId: String,
+        secretValue: String? = null,
+        secretScope: String? = null
+    ): DecideDecisionApiResponse = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(DecideDecisionRequest(optionId, clientRequestId, secretValue, secretScope))
+            .toRequestBody(jsonMedia)
+        val req = Request.Builder()
+            .url(decisionUrl(desktop, decisionId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(body)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("设备授权已失效，请重新扫码"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<DecideDecisionApiResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(payload?.message ?: tr("决策提交失败（HTTP ${resp.code}）"))
+            }
+            payload
+        }
     }
 
     private suspend fun postCommand(
@@ -303,41 +384,59 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .post(body)
             .build()
         client.newCall(req).execute().use { resp ->
-            if (resp.code == 401) throw DesktopBridgeException("授权已失效", unauthorized = true)
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
             val payload = runCatching {
                 json.decodeFromString<DesktopCommandResponse>(resp.body?.string().orEmpty())
             }.getOrNull()
-            if (!resp.isSuccessful) throw DesktopBridgeException(payload?.message ?: "$failure（HTTP ${resp.code}）")
+            if (!resp.isSuccessful) throw DesktopBridgeException(payload?.message?.let { tr(it) } ?: "$failure（HTTP ${resp.code}）")
             payload
         }
     }
 
     fun connectWebSocket(
         desktop: PairedDesktopInfo,
+        onOpen: () -> Unit = {},
         onEvent: (MobileWsEnvelope) -> Unit,
-        onDisconnect: () -> Unit
+        onDisconnect: (String) -> Unit
     ) {
         disconnectWebSocket()
         val req = Request.Builder()
             .url(webSocketUrl(desktop))
             .build()
-        activeSocket = client.newWebSocket(req, object : WebSocketListener() {
+        activeSocket = wsClient.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (activeSocket === webSocket) {
+                    onOpen()
+                }
+            }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (activeSocket !== webSocket) return
                 runCatching { json.decodeFromString<MobileWsEnvelope>(text) }
                     .onSuccess(onEvent)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (activeSocket === webSocket) {
                     activeSocket = null
-                    onDisconnect()
+                    onDisconnect(describeWebSocketDisconnect(closeCode = code, closeReason = reason))
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (activeSocket === webSocket) {
                     activeSocket = null
-                    onDisconnect()
+                    onDisconnect(
+                        describeWebSocketDisconnect(
+                            closeCode = 1006,
+                            error = t,
+                            httpStatus = response?.code
+                        )
+                    )
                 }
             }
         })

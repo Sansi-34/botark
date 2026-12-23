@@ -5,12 +5,16 @@ import type { GrokMainEvent } from '@shared/ipc'
 import type { Bot } from '@/types'
 import { buildRoomJson } from '@/lib/conversationExport'
 import { useBotStore } from '@/store/botStore'
-import { mentions, roomMarkdown, splitMentionSegments, stripFinalPrefix, supportsCollabRooms, turnPrompt, type CollabRoom, type RoomMember } from './model'
+import { collectLiveRuns } from '@/workspace/liveRunsModel'
+import { mentions, roomMarkdown, roomMediaPreview, splitMentionSegments, stripFinalPrefix, supportsCollabRooms, turnPrompt, type CollabRoom, type RoomMember } from './model'
 import {
   addMemberToRoom,
   clearRoomTranscript,
   deleteRoom,
   flushRoomPersistence,
+  isViewingRoom,
+  markRoomRead,
+  markRoomReadIfViewing,
   renameRoom,
   setRoomAdministrator,
   stopRoom,
@@ -50,6 +54,20 @@ afterEach(() => {
   for (const room of useRooms.getState().rooms) stopRoom(room.id)
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+it('counts bot replies as unread only when the room is not open, and clears them when read', async () => {
+  fixture('manual', async () => 'Done')
+  useBotStore.setState({ selectedBotId: 'another-bot' })
+  await submitBrief('room', '@Muse check')
+  expect(useRooms.getState().rooms[0]?.unread).toBe(1)
+  markRoomRead('room')
+  expect(useRooms.getState().rooms[0]?.unread).toBeUndefined()
+
+  fixture('manual', async () => 'Done')
+  useBotStore.setState({ selectedBotId: 'room' })
+  await submitBrief('room', '@Muse check')
+  expect(useRooms.getState().rooms[0]?.unread).toBeUndefined()
 })
 
 it('shows Grok text and files before a room turn completes and stores one final reply', async () => {
@@ -621,6 +639,67 @@ it('lets another account take over while an interrupted member is still preparin
   expect(useRooms.getState().rooms[0]?.members[0]?.sessionId).toBeUndefined()
 })
 
+it('treats a Muse room turn superseded by a newer account turn as neutral without a room failure notice', async () => {
+  fixture('manual', async () => {
+    throw new Error("Error invoking remote method 'bothub:muse:rpc': Error: Muse turn superseded")
+  }, 8, [{ ...members[0]!, platform: 'meta-muse', sessionId: 'muse-room-session' }])
+  await submitBrief('room', '@Muse first question')
+  const state = useRooms.getState()
+  expect(state.errors.room).toBeUndefined()
+  expect(state.speakers.room).toBeUndefined()
+  expect(state.rooms[0]?.messages.some((m) => m.notice)).toBe(false)
+  const runs = collectLiveRuns({
+    bots: useBotStore.getState().bots,
+    accounts: {},
+    messages: {},
+    typing: {},
+    activity: {},
+    rooms: state.rooms,
+    roomErrors: state.errors,
+    speakers: state.speakers,
+    turnProgress: state.turnProgress,
+    liveReplies: state.liveReplies
+  })
+  expect(runs).toEqual([])
+})
+
+it('supersedes an in-flight Muse room turn cleanly when a newer brief arrives without double-sending', async () => {
+  let rejectFirst!: (err: unknown) => void
+  const calls: string[] = []
+  let emit!: (msg: IncomingMessage) => void
+  const roster: RoomMember[] = [{ ...members[0]!, platform: 'meta-muse', sessionId: 'muse-room-session' }]
+  fixture('manual', async () => 'unused', 8, roster)
+  vi.spyOn(adapterRegistry, 'get').mockReturnValue({
+    getStatus: () => 'online',
+    onMessage: (listener: typeof emit) => { emit = listener; return () => {} },
+    sendMessage: (m: OutgoingMessage): Promise<SendReceipt> => {
+      calls.push(m.text)
+      if (calls.length === 1) {
+        return new Promise<SendReceipt>((_resolve, reject) => {
+          rejectFirst = reject
+          m.signal?.addEventListener('abort', () => reject(new Error('Muse turn superseded')), { once: true })
+        })
+      }
+      emit({ id: 'r2', conversationId: m.conversationId, accountId: m.accountId, text: 'Follow-up answer', createdAt: 2 })
+      return Promise.resolve({ messageId: 'receipt-2', acceptedAt: 2, sessionId: 'muse-room-session' })
+    }
+  } as unknown as PlatformAdapter)
+
+  const first = submitBrief('room', '@Muse first question')
+  await vi.waitFor(() => expect(calls).toHaveLength(1))
+  const second = submitBrief('room', '@Muse newer question')
+  rejectFirst(new Error('Muse turn superseded'))
+  await Promise.all([first, second])
+
+  expect(calls).toHaveLength(2)
+  expect(calls[0]).toContain('first question')
+  expect(calls[1]).toContain('newer question')
+  const state = useRooms.getState()
+  expect(state.errors.room).toBeUndefined()
+  expect(state.speakers.room).toBeUndefined()
+  expect(state.rooms[0]?.messages.some((m) => m.notice)).toBe(false)
+})
+
 it('leaves delegated [FINAL] messages as drafts and exports the selected historical final', async () => {
   const replies = ['@Dot review', '[FINAL] draft', '[FINAL] first', '[FINAL] second']
   const id = adminFixture(async () => replies.shift()!)
@@ -924,4 +1003,42 @@ it('gates Orca bots out of collaboration rooms so Home chats never receive room 
   expect(res.ok).toBe(false)
   expect(res.error).toContain('Orca')
   expect(useRooms.getState().rooms[0]?.members.some((m) => m.botId === 'orca-bot')).toBe(false)
+})
+
+
+it('keeps unread when the selected room window is hidden or blurred, and clears only while visible and focused', async () => {
+  fixture('manual', async () => 'Done')
+  useBotStore.setState({ selectedBotId: 'room', webSessionOpen: false })
+  vi.stubGlobal('document', { visibilityState: 'hidden', hasFocus: () => true })
+  expect(isViewingRoom('room')).toBe(false)
+  await submitBrief('room', '@Muse check')
+  expect(useRooms.getState().rooms[0]?.unread).toBe(1)
+
+  markRoomReadIfViewing('room')
+  expect(useRooms.getState().rooms[0]?.unread).toBe(1)
+
+  vi.stubGlobal('document', { visibilityState: 'visible', hasFocus: () => false })
+  expect(isViewingRoom('room')).toBe(false)
+  markRoomReadIfViewing('room')
+  expect(useRooms.getState().rooms[0]?.unread).toBe(1)
+
+  useBotStore.setState({ webSessionOpen: true })
+  vi.stubGlobal('document', { visibilityState: 'visible', hasFocus: () => true })
+  expect(isViewingRoom('room')).toBe(false)
+  markRoomReadIfViewing('room')
+  expect(useRooms.getState().rooms[0]?.unread).toBe(1)
+
+  useBotStore.setState({ webSessionOpen: false })
+  expect(isViewingRoom('room')).toBe(true)
+  markRoomReadIfViewing('room')
+  expect(useRooms.getState().rooms[0]?.unread).toBeUndefined()
+})
+
+it('labels media-only room previews like sidebar rows', () => {
+  expect(roomMediaPreview([{ kind: 'image', path: '/tmp/photo.png' }])).toBe('[Image] photo.png')
+  expect(roomMediaPreview([{ kind: 'image', path: 'data:image/png;base64,AAAA' }])).toBe('[Image]')
+  expect(roomMediaPreview([{ kind: 'file', path: '/tmp/clip.mp4' }])).toBe('[Video] clip.mp4')
+  expect(roomMediaPreview([{ kind: 'file', path: 'blob:demo', name: 'screen capture', mimeType: 'video/webm' }])).toBe('[Video] screen capture')
+  expect(roomMediaPreview([{ kind: 'file', path: '/tmp/report.pdf' }])).toBe('📎 report.pdf')
+  expect(roomMediaPreview([])).toBe('')
 })

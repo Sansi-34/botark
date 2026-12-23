@@ -1,6 +1,8 @@
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { memo, useCallback, useMemo, useState } from 'react'
 import { AlertCircle, Check, Clock3, Copy, CornerDownRight, ExternalLink, FileText, Globe, KeyRound, Loader2, Maximize2, RotateCw, Wrench } from 'lucide-react'
+import type { DsBotSecretRequestView } from '@shared/ipc'
+import { DsBotSecretRequestCard } from '@/components/dsbot/DsBotSecretCard'
 import { cn } from '@/lib/cn'
 import { formatClock } from '@/lib/format'
 import { useBotStore } from '@/store/botStore'
@@ -34,6 +36,7 @@ interface MessageBubbleProps {
   isLastInRun: boolean
   /** Shown in the meta line when a bot has several accounts. */
   accountLabel?: string
+  secretByToolCallId?: ReadonlyMap<string, DsBotSecretRequestView>
   onRetry?: (messageId: string) => void
 }
 
@@ -91,6 +94,8 @@ function DeliveryState({ message, onRetry }: Pick<MessageBubbleProps, 'message' 
       )
     case 'sent':
       return <Check className="size-3 shrink-0" aria-label={t('Sent')} />
+    case 'superseded':
+      return null
     default:
       return null
   }
@@ -905,12 +910,21 @@ export const MessageBubble = memo(function MessageBubble({
   isFirstInRun: _isFirstInRun,
   isLastInRun,
   accountLabel,
+  secretByToolCallId,
   onRetry
 }: MessageBubbleProps) {
   useDesktopLocale()
   const mine = message.role === 'user'
   const optionWidgets = (!mine && message.widgets?.filter((w) => w.kind === 'option')) || []
-  const tools = (!mine && message.tools) || []
+  const allTools = (!mine && message.tools) || []
+  const secretRequests = !mine && secretByToolCallId
+    ? allTools.flatMap((tool) => {
+        if (tool.name !== 'request_secret') return []
+        const req = secretByToolCallId.get(tool.id)
+        return req ? [req] : []
+      })
+    : []
+  const tools = secretRequests.length > 0 ? allTools.filter((tool) => tool.name !== 'request_secret') : allTools
   const media = useMemo(() => getMessageMedia(message), [message])
   const rich = (!mine && message.richWidgets) || []
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
@@ -1050,6 +1064,13 @@ export const MessageBubble = memo(function MessageBubble({
       )}
 
       {/* 1. Tool execution trace / thinking status above the assistant reply */}
+      {!mine && secretRequests.length > 0 && (
+        <div className="mb-1.5 flex w-full max-w-[560px] flex-col gap-2">
+          {secretRequests.map((req) => (
+            <DsBotSecretRequestCard key={req.id} request={req} />
+          ))}
+        </div>
+      )}
       {!mine && tools.length > 0 && <ToolChips tools={tools} />}
 
       {/* 2. User uploaded attachment chips / image & video previews */}
@@ -1226,7 +1247,7 @@ export const MessageBubble = memo(function MessageBubble({
         <OptionChips key={w.widgetId || w.options.join('|')} message={message} widget={w} />
       ))}
 
-      {(isLastInRun || message.delivery === 'failed' || message.delivery === 'no-reply' || !mine) && (
+      {(isLastInRun || message.delivery === 'failed' || message.delivery === 'no-reply' || Boolean(message.scheduleId) || !mine) && (
         <div
           className={cn(
             'mt-1 flex min-h-5 max-w-full flex-wrap items-center gap-x-2 gap-y-1 px-1.5 text-[11px] leading-4 text-ink-muted transition-opacity duration-150',
@@ -1236,6 +1257,14 @@ export const MessageBubble = memo(function MessageBubble({
               : 'opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100'
           )}
         >
+          {message.scheduleId && (
+            <span
+              className="shrink-0 whitespace-nowrap rounded-full bg-sunken px-1.5 py-0.5 text-[10.5px] text-ink-secondary"
+              title={message.scheduleId}
+            >
+              {t('Scheduled')}
+            </span>
+          )}
           {accountLabel && <span className="shrink-0 whitespace-nowrap text-ink-secondary">{accountLabel}</span>}
           {accountLabel && <span className="shrink-0" aria-hidden>·</span>}
           <time dateTime={new Date(message.createdAt).toISOString()} className="shrink-0 whitespace-nowrap tabular-nums">
