@@ -25,6 +25,8 @@ concurrency:
 jobs:
   build:
     name: Build Website
+    # Only auto-deploy Pages on push in the upstream repo; forks can still trigger manually if Pages is enabled.
+    if: github.repository == 'qybaihe/botark' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

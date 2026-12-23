@@ -448,13 +448,13 @@ async function confirmPublicTunnel(
   const intro =
     mode === 'named' && publicUrl
       ? nativeDisplayCopy(
-          '开启后将通过你自己的 Cloudflare 命名隧道在 {0}/mcp 发布专用 MCP 连接器，供你在 ChatGPT / Dot 私聊中把任务委派给已授权的 {1} 个 Grok Bot 智能体。\n\n',
-          'This publishes a dedicated MCP connector at {0}/mcp through your own named Cloudflare Tunnel so you can delegate tasks from a ChatGPT / Dot private chat to your {1} allowed Grok Bot agents.\n\n',
+          '开启后将通过你自己的 Cloudflare 命名隧道在 {0}/mcp 发布专用 MCP 连接器，供你在 ChatGPT / Dot 私聊中把任务委派给已授权的 {1} 个智能体。\n\n',
+          'This publishes a dedicated MCP connector at {0}/mcp through your own named Cloudflare Tunnel so you can delegate tasks from a ChatGPT / Dot private chat to your {1} allowed BotArk agents.\n\n',
           [publicUrl, agentCount]
         )
       : nativeDisplayCopy(
-          '开启后将通过临时 HTTPS 隧道（trycloudflare.com）发布一个专用 MCP 连接器，供你在 ChatGPT / Dot 私聊中把任务委派给已授权的 {0} 个 Grok Bot 智能体。\n\n',
-          'This publishes a dedicated MCP connector through a temporary HTTPS tunnel (trycloudflare.com) so you can delegate tasks from a ChatGPT / Dot private chat to your {0} allowed Grok Bot agents.\n\n',
+          '开启后将通过临时 HTTPS 隧道（trycloudflare.com）发布一个专用 MCP 连接器，供你在 ChatGPT / Dot 私聊中把任务委派给已授权的 {0} 个智能体。\n\n',
+          'This publishes a dedicated MCP connector through a temporary HTTPS tunnel (trycloudflare.com) so you can delegate tasks from a ChatGPT / Dot private chat to your {0} allowed BotArk agents.\n\n',
           [agentCount]
         )
   const closing = persistent
