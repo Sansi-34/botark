@@ -9,6 +9,7 @@ import { classifyOutboxSendError, outboxMessageId, outboxQueueKey, type OutboxPa
 import type { MobileSendCommand, MobileSendResult } from '@shared/mobileSync'
 import { asObj, trimStr } from '@shared/parse'
 import { createSeed } from '@/data/seed'
+import { desktopNotice } from '@/lib/desktopCopy'
 import { t } from '@/lib/i18n'
 import { buildWorkspaceNavigationItems, localRoomsSnapshot } from '@/lib/workspaceNavigation'
 import type { AccountDraft, Bot, BotAccount, BotGroup, ChatMessage, ChatReplyTarget, NewBotInput } from '@/types'
@@ -200,6 +201,7 @@ export interface BotHubState {
   replyingTo: Record<string, ChatReplyTarget | undefined>
   hermesSessionErrors: Record<string, string | undefined>
   chatActionErrors: Record<string, string | undefined>
+  museNewSessionErrors: Record<string, MuseNewSessionError | undefined>
   /** Per-account Grok agentIds explicitly removed from sidebar so auto-sync respects user deletion until manual sync. */
   dismissedGrokAgents: Record<string, string[]>
   /** Per-account DS Bot target ids (`bot:<id>` / `room:<id>`) explicitly removed from sidebar until manual sync. */
@@ -405,6 +407,39 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? formatDeliveryError(error, 'Something went wrong.') : 'Something went wrong.'
 }
 
+export type MuseNewSessionError =
+  | { kind: 'unavailable' }
+  | { kind: 'no-session-id' }
+  | { kind: 'provider'; raw: string }
+
+function unwrapMuseNewSessionReason(raw: string): string {
+  const stripped = formatDeliveryError(raw).trim()
+  const jsonStart = stripped.indexOf('{')
+  if (jsonStart >= 0) {
+    try {
+      const parsed = asObj(JSON.parse(stripped.slice(jsonStart)))
+      const errObj = asObj(parsed?.['error']) ?? parsed
+      const detail = trimStr(errObj?.['message']) || trimStr(errObj?.['code'])
+      if (detail) return detail
+    } catch {
+      /* not a JSON payload */
+    }
+  }
+  return stripped
+}
+
+export function describeMuseNewSessionReason(error: MuseNewSessionError): string {
+  if (error.kind === 'unavailable') return t('Muse connection unavailable')
+  if (error.kind === 'no-session-id') return t('Muse returned no session ID')
+  return desktopNotice(unwrapMuseNewSessionReason(error.raw)) || t('Muse returned no session ID')
+}
+
+export function formatMuseNewSessionError(error: MuseNewSessionError): string {
+  return `${t('Could not start a new conversation. {reason}', { reason: describeMuseNewSessionReason(error) })} ${
+    t('Your current chat is still open. Retry to create a separate conversation, or choose one from the session list.')
+  }`
+}
+
 function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
   if (!(key in record)) return record
   const { [key]: _removed, ...rest } = record
@@ -445,11 +480,13 @@ export const useBotStore = create<BotHubState>()(
 
   // An account or session can be selected again while an earlier request for it is still pending.
   const sessionSelections = new Map<string, symbol>()
+  const museNewSessionInFlight = new Map<string, { selection: symbol; promise: Promise<void> }>()
   const nextConversationEpoch = (epochs: Record<string, number> | undefined, botId: string): Record<string, number> => ({
     ...epochs,
     [botId]: (epochs && Object.hasOwn(epochs, botId) ? epochs[botId]! : 0) + 1
   })
   const markSessionSelection = (botId: string) => {
+    museNewSessionInFlight.delete(botId)
     const selection = Symbol()
     sessionSelections.set(botId, selection)
     set((state) => ({ conversationEpochs: nextConversationEpoch(state.conversationEpochs, botId) }))
@@ -485,7 +522,24 @@ export const useBotStore = create<BotHubState>()(
   const accountCleanup = new Map<string, Promise<void>>()
   let workspaceGeneration = Symbol()
   let credentialCleanup: Promise<void> | undefined
-  const invalidateAccount = (id: string) => accountGenerations.set(id, Symbol())
+  const invalidateAccount = (id: string) => {
+    accountGenerations.set(id, Symbol())
+    const affected = new Set(get().bots.filter((b) => b.activeAccountId === id).map((b) => b.id))
+    for (const botId of affected) {
+      museNewSessionInFlight.delete(botId)
+      sessionSelections.set(botId, Symbol())
+    }
+    if (!affected.size) return
+    set((state) => {
+      let chatActionErrors = state.chatActionErrors
+      let museNewSessionErrors = state.museNewSessionErrors
+      for (const botId of affected) {
+        chatActionErrors = omitKey(chatActionErrors, botId)
+        museNewSessionErrors = omitKey(museNewSessionErrors, botId)
+      }
+      return { chatActionErrors, museNewSessionErrors }
+    })
+  }
   const watchAccount = (id: string) => {
     const generation = accountGenerations.get(id)
     const workspace = workspaceGeneration
@@ -552,7 +606,8 @@ export const useBotStore = create<BotHubState>()(
       ...clearedTurn(state, bot),
       conversationEpochs: nextConversationEpoch(state.conversationEpochs, bot.id),
       replyingTo: omitKey(state.replyingTo, bot.id),
-      chatActionErrors: omitKey(state.chatActionErrors, bot.id)
+      chatActionErrors: omitKey(state.chatActionErrors, bot.id),
+      museNewSessionErrors: omitKey(state.museNewSessionErrors, bot.id)
     }
   }
 
@@ -696,11 +751,18 @@ export const useBotStore = create<BotHubState>()(
 
   const setChatActionError = (botId: string, error?: string) =>
     set((state) => {
-      if (state.chatActionErrors[botId] === error) return state
+      if (state.chatActionErrors[botId] === error && !state.museNewSessionErrors[botId]) return state
       return {
-        chatActionErrors: error ? { ...state.chatActionErrors, [botId]: error } : omitKey(state.chatActionErrors, botId)
+        chatActionErrors: error ? { ...state.chatActionErrors, [botId]: error } : omitKey(state.chatActionErrors, botId),
+        museNewSessionErrors: omitKey(state.museNewSessionErrors, botId)
       }
     })
+
+  const setMuseNewSessionError = (botId: string, error: MuseNewSessionError) =>
+    set((state) => ({
+      chatActionErrors: { ...state.chatActionErrors, [botId]: formatMuseNewSessionError(error) },
+      museNewSessionErrors: { ...state.museNewSessionErrors, [botId]: error }
+    }))
 
   const reportHistoryError = (bot: Bot, selection: symbol, error: unknown) => {
     if (isCurrentSession(bot, selection)) setChatActionError(bot.id, errorMessage(error))
@@ -1315,6 +1377,7 @@ export const useBotStore = create<BotHubState>()(
     replyingTo: {},
     hermesSessionErrors: {},
     chatActionErrors: {},
+    museNewSessionErrors: {},
     dismissedGrokAgents: {},
     dismissedDsBotAgents: {},
 
@@ -2242,24 +2305,49 @@ export const useBotStore = create<BotHubState>()(
       commitHistory(target, selection, before, museHistory(rows, botId, bot.activeAccountId), { turnMediaDedup: true })
     },
 
-    startNewMuseSession: async (botId) => {
-      const bot = get().bots.find((b) => b.id === botId)
-      if (!bot || bot.platformId !== 'meta-muse') return
-      const selection = markSessionSelection(botId)
-      const bridge = electronBridge()
-      setChatActionError(botId)
-      let sessionId: string | undefined
-      try {
-        const res = await bridge?.muse?.startSession?.(bot.activeAccountId)
-        const id = res?.sessionId
-        if (typeof id === 'string' && id.trim()) sessionId = id.trim()
-      } catch (error) {
-        if (!isCurrentSession(bot, selection)) return
-        // Like the web client and rooms, a new chat can start as a local draft and
-        // let chat.stream allocate the session_id on the first send (#255).
-        console.warn('[muse] session.start failed; starting a local draft session', error)
-      }
-      if (isCurrentSession(bot, selection)) setFreshSession(bot, sessionId)
+    startNewMuseSession: (botId) => {
+      const cached = museNewSessionInFlight.get(botId)
+      if (cached && sessionSelections.get(botId) === cached.selection) return cached.promise
+      const selection = Symbol()
+      const run = (async () => {
+        const bot = get().bots.find((b) => b.id === botId)
+        if (!bot || bot.platformId !== 'meta-muse') return
+        const bridge = electronBridge()
+        // Reserve ordering without bumping conversationEpoch: if session.start fails we stay
+        // in the current conversation, so draft outbox items and in-flight ACK binding stay valid.
+        const previousSelection = sessionSelections.get(botId)
+        sessionSelections.set(botId, selection)
+        setChatActionError(botId)
+        const failStart = (error: MuseNewSessionError) => {
+          if (sessionSelections.get(botId) !== selection) return
+          if (previousSelection) sessionSelections.set(botId, previousSelection)
+          else sessionSelections.delete(botId)
+          // Muse chat.stream has no "create new session" flag; omitting session_id can post
+          // to the main conversation. Keep the current chat intact instead of faking a new one (#294).
+          setMuseNewSessionError(botId, error)
+        }
+        if (!bridge?.muse?.startSession) {
+          failStart({ kind: 'unavailable' })
+          return
+        }
+        try {
+          const res = await bridge.muse.startSession(bot.activeAccountId)
+          if (!isCurrentSession(bot, selection)) return
+          const id = res?.sessionId
+          if (typeof id !== 'string' || !id.trim()) {
+            failStart({ kind: 'no-session-id' })
+            return
+          }
+          setFreshSession(bot, id.trim())
+        } catch (error) {
+          const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+          failStart({ kind: 'provider', raw })
+        }
+      })().finally(() => {
+        if (museNewSessionInFlight.get(botId)?.promise === run) museNewSessionInFlight.delete(botId)
+      })
+      museNewSessionInFlight.set(botId, { selection, promise: run })
+      return run
     },
 
     startNewGrokSession: async (botId) => {
@@ -3801,6 +3889,7 @@ export const useBotStore = create<BotHubState>()(
           activity: nextState.activity,
           replyingTo: nextState.replyingTo,
           chatActionErrors: nextState.chatActionErrors,
+          museNewSessionErrors: nextState.museNewSessionErrors,
           accounts: {
             ...nextState.accounts,
             [accountId]: {
@@ -3957,6 +4046,7 @@ export const useBotStore = create<BotHubState>()(
         await bridge?.orca?.clearAuth?.('*').catch(() => undefined)
         await bridge?.today?.clearAuth?.('*').catch(() => undefined)
         await bridge?.muse?.clearProxyPool?.().catch(() => undefined)
+        await bridge?.dispatchMcp?.request({ op: 'purgeMiniApps' }).catch(() => undefined)
         await bridge?.vault?.clearAll?.().catch(() => undefined)
         try {
           if (typeof window !== 'undefined') window.localStorage.removeItem('bothub.dot.memorySnapshot')
@@ -3975,6 +4065,7 @@ export const useBotStore = create<BotHubState>()(
       await electronBridge()?.gemini?.clearHistory('*')
       const fresh = createSeed()
       sessionSelections.clear()
+      museNewSessionInFlight.clear()
       pendingHarkSelections.clear()
       transcriptTransitions.clear()
       historyRefreshCoordinator.clear()
@@ -3991,6 +4082,7 @@ export const useBotStore = create<BotHubState>()(
         conversationEpochs: {},
         hermesSessionErrors: {},
         chatActionErrors: {},
+        museNewSessionErrors: {},
         replyingTo: {},
         dismissedGrokAgents: {},
         dismissedDsBotAgents: {},

@@ -5,9 +5,9 @@
 >
 > **核心增强**
 > - **服务器部署与运维套件（[`deploy/`](deploy/) · [中文指南](deploy/README.md)）**：`Dockerfile`（含条件式 `HEALTHCHECK`）、`docker-compose.yml`（Xvfb + Fluxbox + 仅限回环的 noVNC）、`systemd` 模板与 `.env.example`
-> - **常驻统一调度网关（MCP + REST）**：保留上游 `v0.26.0` 的全部新能力（多 Token 作用域隔离、按类别审批、审计日志、Named Cloudflare Tunnel + Access JWT、定时任务、离线队列、PeerSync 与自建密文中继），并扩展 REST 接口（`GET /api/agents`、`POST /api/tasks`、`GET /api/tasks/:id`），与 `/mcp` 共享同一套鉴权、白名单、类别审批与审计链路
+> - **常驻统一调度网关（MCP + REST）**：保留上游 `v0.26.0+` 的全部新能力（多 Token 作用域隔离、按类别审批、审计日志、沙盒计算型 Mini Apps、Named Cloudflare Tunnel + Access JWT、定时任务、离线队列、群聊分支与导出、PeerSync 与自建密文中继），并扩展 REST 接口（`GET /api/agents`、`POST /api/tasks`、`GET /api/tasks/:id`），与 `/mcp` 共享同一套鉴权、白名单、类别审批与审计链路
 > - **5 大平台统一注册层**：支持 **Grok Bot**、**Hermes**、**Google Gemini (API)**、**ChatGPT Dot** 与 **Meta Muse**
-> - **一键 Linux 打包发布（[`linux-release.yml`](.github/workflows/linux-release.yml)）**：快速构建 `.deb`、`.AppImage`、`latest-linux.yml` 与 `SHA256SUMS.txt` · [查看全部定制版 Release](https://github.com/Sansi-34/botark/releases)（最新已发布：`linux-v0.22.1-custom.3`）
+> - **一键 Linux 打包发布（[`linux-release.yml`](.github/workflows/linux-release.yml)）**：快速构建 `.deb`、`.AppImage`、`latest-linux.yml` 与 `SHA256SUMS.txt` · [下载最新定制版 `linux-v0.26.0-custom.1`](https://github.com/Sansi-34/botark/releases/tag/linux-v0.26.0-custom.1)
 >
 > **已回馈并合入上游的 PR**：[#186](https://github.com/qybaihe/botark/pull/186)（Linux AppImage 便携模式与 `.deb` 自动更新降级）· [#193](https://github.com/qybaihe/botark/pull/193)（跨平台 `cloudflared` 安装指引）· [#213](https://github.com/qybaihe/botark/pull/213)（常驻 MCP 网关与 `/healthz`）
 >

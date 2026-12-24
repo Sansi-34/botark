@@ -16,7 +16,11 @@ function isTransientRenameError(error: unknown): boolean {
  * tracking a file snapshot do not have to serialize the payload twice.
  */
 export function writeJsonAtomic(path: string, data: unknown, mode = 0o600): string {
-  const payload = JSON.stringify(data, null, 2)
+  return writeTextAtomic(path, JSON.stringify(data, null, 2), mode)
+}
+
+/** Atomic mode-0600 write for callers that already hold the exact serialized JSON text. */
+export function writeTextAtomic(path: string, payload: string, mode = 0o600): string {
   mkdirSync(dirname(path), { recursive: true })
   const tmp = `${path}.${randomUUID()}.tmp`
   try {
@@ -48,7 +52,14 @@ export function writeJsonAtomic(path: string, data: unknown, mode = 0o600): stri
 
 /** Retry transient file locks without blocking the main thread. */
 export async function writeJsonAtomicAsync(path: string, data: unknown, mode = 0o600): Promise<void> {
-  const payload = JSON.stringify(data, null, 2)
+  await writeTextAtomicAsync(path, JSON.stringify(data, null, 2), mode)
+}
+
+/**
+ * Async temp-file + rename write for already-serialized text. The temp file lives beside
+ * the target so the rename stays on one filesystem, and is removed if anything fails.
+ */
+export async function writeTextAtomicAsync(path: string, payload: string, mode = 0o600): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   const tmp = `${path}.${randomUUID()}.tmp`
   try {
