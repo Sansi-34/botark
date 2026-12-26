@@ -108,6 +108,7 @@ describe('credentialDecisionSource', () => {
   it('localizes credential approval cards across all six locales in DecisionInbox', () => {
     useBotStore.setState({ bots: [BOT] })
     const locales: Locale[] = ['zh', 'en', 'ja', 'es', 'ko', 'ca']
+    usePrefsStore.setState({ locale: 'en' })
     const english = mapCredentialApprovalToDecision(sampleCard(), NOW).title
     for (const locale of locales) {
       usePrefsStore.setState({ locale })
