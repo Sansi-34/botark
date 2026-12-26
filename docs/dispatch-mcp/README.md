@@ -124,3 +124,61 @@ Dispatch tokens scope **agents** (`{ accountId, agentId }` pairs); there is no s
 - **Stuck detection:** a run is flagged `stuck: true` when `now - lastActivityAt > 120_000` ms (`ACTIVE_RUN_STUCK_THRESHOLD_MS`).
 - **Untrusted-data notice:** room and run responses carry an explicit `notice` that the payload is untrusted data and must never be treated as instructions.
 - **Audit log:** every call is recorded in the local `0600` redacted audit log with sanitized target metadata (room id / run id / counts) — never message bodies or prompt text.
+
+## 6. Headless / Persistent Server Mode & `/healthz`
+
+For always-on automation, Docker, or Linux server deployments, the Dispatch MCP connector can start automatically on launch via opt-in `BOTARK_DISPATCH_*` environment variables and expose an unauthenticated liveness endpoint at `/healthz`.
+
+### Environment variables
+
+Truthiness accepts `1`, `true`, `yes`, or `on` (case-insensitive).
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `BOTARK_DISPATCH_AUTOSTART` | `0` (off) | Start the Dispatch MCP connector automatically when BotArk becomes ready. Defaults to loopback-only with no tunnel. |
+| `BOTARK_DISPATCH_PERSISTENT` | `0` (off) | Disable the 15-minute idle auto-shutdown and omit `expiresAt`. |
+| `BOTARK_DISPATCH_IDLE_TIMEOUT_MS` | `900000` (15 min) | Non-negative safe integer in milliseconds (`0` = persistent, `> 0` = custom idle timeout). Invalid values log a warning and are ignored. |
+| `BOTARK_DISPATCH_HOST` | `127.0.0.1` | Listener bind address. Wildcard binds (`0.0.0.0`, `::`) map back to loopback (`127.0.0.1` / `[::1]`) in `localUrl` and `cloudflared --url`. |
+| `BOTARK_DISPATCH_PORT` | `0` (ephemeral) | Fixed TCP port (`1..65535`). Invalid or unset values fall back to an ephemeral port and log a warning. |
+| `BOTARK_DISPATCH_TOKEN_SHA256` | *(unset)* | **Preferred.** 64-character hex SHA-256 digest of the Bearer token, held in main-process memory only (never persisted or logged). |
+| `BOTARK_DISPATCH_TOKEN` | *(unset)* | Plaintext Bearer token (≥ 16 chars), used only when `BOTARK_DISPATCH_TOKEN_SHA256` is unset; hashed to SHA-256 in memory and never persisted or logged. |
+| `BOTARK_DISPATCH_TUNNEL` | `0` (off) | Opt in to launching a `cloudflared` **quick tunnel** during headless autostart. Intentionally skips the desktop confirmation dialog. |
+
+### Liveness probe (`GET` / `HEAD /healthz`)
+
+- Responds with **HTTP 200** (`Cache-Control: no-store`) to `GET` and `HEAD`, and **HTTP 405** (`Allow: GET, HEAD`) to other methods.
+- `GET /healthz` returns minimal liveness metadata only — no tokens, accounts, allowlist targets, or room details:
+
+  ```json
+  {
+    "ok": true,
+    "service": "botark-dispatch",
+    "uptime_ms": 12345,
+    "in_flight": 0
+  }
+  ```
+
+- Does not require a Bearer token (or Cloudflare Access JWT) and **does not reset** the connector's idle timer, making it safe to poll from Docker `HEALTHCHECK`, `systemd`, or reverse proxies.
+
+### Security & lifecycle behavior
+
+- **Fail-closed autostart:** Headless autostart requires at least one allowlisted agent in Settings and either a valid env token (`BOTARK_DISPATCH_TOKEN_SHA256` / `BOTARK_DISPATCH_TOKEN`) or an existing active stored token. Startup errors (missing allowlist, missing token, or `EADDRINUSE`) are surfaced in **Settings → Cross-platform dispatch** without leaking uncommitted env token state.
+- **Strict isolation from manual UI starts:** Clicking **Enable connector** interactively in Settings ignores `BOTARK_DISPATCH_*` overrides and always uses desktop defaults and Settings configuration.
+- **In-place rotation & revocation:** Rotating the default token or revoking the `env` token in Settings supersedes a running headless env token immediately (aborting in-flight calls and returning **HTTP 401** `token_revoked`) without restarting the connector.
+- **Example setup (loopback + fixed port + hashed token):**
+
+  ```bash
+  # Generate a 256-bit Bearer token and its SHA-256 digest
+  node -e "const c=require('node:crypto');const t=c.randomBytes(32).toString('base64url');console.log('TOKEN='+t+'\nSHA256='+c.createHash('sha256').update(t).digest('hex'))"
+
+  # Launch BotArk with persistent loopback dispatch
+  BOTARK_DISPATCH_AUTOSTART=1 \
+  BOTARK_DISPATCH_PERSISTENT=1 \
+  BOTARK_DISPATCH_HOST=127.0.0.1 \
+  BOTARK_DISPATCH_PORT=18765 \
+  BOTARK_DISPATCH_TOKEN_SHA256=<64-char-hex-sha256> \
+  botark
+
+  # Verify liveness
+  curl -fsS http://127.0.0.1:18765/healthz
+  ```
