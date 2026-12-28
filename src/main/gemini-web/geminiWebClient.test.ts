@@ -917,3 +917,262 @@ describe('Gemini Web attachment uploads', () => {
     expect(last && 'error' in last ? last.error : undefined).toBeUndefined()
   })
 })
+
+describe('Gemini Web stream timeout decoupling & abort classification (#341)', () => {
+  beforeEach(() => {
+    fetchRpc.mockReset()
+    savedAuthUsers.clear()
+    clearGeminiWebAccountState('acct')
+  })
+
+  afterEach(() => {
+    cancelGeminiWebRun('acct')
+    vi.useRealTimers()
+  })
+
+  it('does not abort an active StreamGenerate response body when the first chunk arrives after the connect timeout', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    fetchRpc.mockResolvedValueOnce(htmlResponse(APP_HTML))
+
+    let streamSignal: AbortSignal | undefined
+    let pushChunk!: (chunk: string | null) => void
+    fetchRpc.mockImplementationOnce(async (_url, opts) => {
+      streamSignal = opts.signal ?? undefined
+      const pending: Array<string | null> = []
+      let waiting: ((chunk: string | null) => void) | undefined
+      let abortReject: ((err: unknown) => void) | undefined
+      pushChunk = (chunk) => {
+        if (waiting) {
+          const resolve = waiting
+          waiting = undefined
+          resolve(chunk)
+        } else {
+          pending.push(chunk)
+        }
+      }
+      streamSignal?.addEventListener('abort', () => {
+        abortReject?.(new DOMException('The operation was aborted', 'AbortError'))
+      }, { once: true })
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        body: {
+          getReader: () => ({
+            read: () => new Promise<{ done: boolean; value?: Uint8Array }>((resolve, reject) => {
+              if (streamSignal?.aborted) {
+                reject(new DOMException('The operation was aborted', 'AbortError'))
+                return
+              }
+              abortReject = reject
+              const emitChunk = (chunk: string | null) => {
+                abortReject = undefined
+                resolve({
+                  done: chunk === null,
+                  value: chunk === null ? undefined : new TextEncoder().encode(chunk)
+                })
+              }
+              if (pending.length > 0) emitChunk(pending.shift()!)
+              else waiting = emitChunk
+            }),
+            cancel: async () => undefined,
+            releaseLock: () => undefined
+          })
+        }
+      } as unknown as Response
+    })
+
+    const events: GeminiWebTurnEvent[] = []
+    await sendAndStreamGeminiWebMessage({
+      accountId: 'acct',
+      conversationId: 'room-turn-1',
+      clientMessageId: 'msg-slow-room',
+      text: 'Collaboration room: Team. You are @Gemini. @Gemini 你叫什么',
+      onEvent: (e) => events.push(e)
+    })
+
+    // Advance past both the old 25s RPC timeout and the 45s connect timeout while
+    // Gemini is still thinking before the first frame (within the 90s idle limit).
+    await vi.advanceTimersByTimeAsync(50_000)
+    expect(streamSignal?.aborted).toBe(false)
+    expect(events.some((e) => e.type === 'stream' && e.error)).toBe(false)
+
+    pushChunk(")]}'\n\n" + wrb('hNvQHb', [[[['c_room123456789', 'r_room1', 'rc_room1']], ['我是 Gemini。']]]))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(streamSignal?.aborted).toBe(false)
+
+    pushChunk(null)
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'stream' && e.done)).toBe(true))
+
+    expect(events.some((e) => e.type === 'accepted' && e.sessionId === 'c_room123456789')).toBe(true)
+    const finalEvent = events.filter((e) => e.type === 'stream').at(-1)
+    expect(finalEvent).toMatchObject({ done: true, text: '我是 Gemini。', sessionId: 'c_room123456789' })
+    expect(finalEvent && 'error' in finalEvent ? finalEvent.error : undefined).toBeUndefined()
+  })
+
+  it('classifies StreamGenerate connect timeouts as 504 TIMEOUT even when ses.fetch rejects with AbortError("The operation was aborted")', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    fetchRpc.mockResolvedValueOnce(htmlResponse(APP_HTML))
+    fetchRpc.mockImplementationOnce((_url, opts) => new Promise<Response>((_resolve, reject) => {
+      opts.signal?.addEventListener('abort', () => {
+        reject(new DOMException('The operation was aborted', 'AbortError'))
+      }, { once: true })
+    }))
+
+    const events: GeminiWebTurnEvent[] = []
+    const sendPromise = sendAndStreamGeminiWebMessage({
+      accountId: 'acct',
+      conversationId: 'room-turn-2',
+      clientMessageId: 'msg-connect-timeout',
+      text: '@Gemini 你叫什么',
+      onEvent: (e) => events.push(e)
+    })
+    const settled = sendPromise.catch((err: unknown) => err)
+
+    await vi.advanceTimersByTimeAsync(45_000)
+    const err = await settled
+    expect(err).toMatchObject({
+      status: 504,
+      code: 'TIMEOUT',
+      message: 'Gemini Web StreamGenerate request timed out'
+    })
+    expect((err as Error).message).not.toContain('The operation was aborted')
+    expect(events.some((e) => e.type === 'accepted')).toBe(false)
+  })
+
+  it('classifies bootstrap body timeouts as session initialization timeout when Electron throws AbortError("The operation was aborted")', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    fetchRpc.mockImplementationOnce(async (_url, opts) => ({
+      ok: true,
+      status: 200,
+      url: `${GEMINI_WEB_ORIGIN}/app`,
+      headers: new Headers({ 'content-type': 'text/html' }),
+      text: () => new Promise<string>((_resolve, reject) => {
+        opts.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted', 'AbortError'))
+        }, { once: true })
+      })
+    }) as unknown as Response)
+
+    const sendPromise = sendAndStreamGeminiWebMessage({
+      accountId: 'acct',
+      conversationId: 'room-turn-3',
+      clientMessageId: 'msg-init-timeout',
+      text: '@Gemini 你叫什么',
+      onEvent: () => undefined
+    })
+    const settled = sendPromise.catch((err: unknown) => err)
+
+    await vi.advanceTimersByTimeAsync(25_000)
+    const err = await settled
+    expect(err).toMatchObject({
+      status: 504,
+      code: 'SESSION_INIT_TIMEOUT',
+      message: 'Gemini Web session initialization timed out'
+    })
+    expect((err as Error).message).not.toContain('The operation was aborted')
+  })
+
+  it('classifies pre-acceptance stream idle timeout as 504 instead of leaking bare "The operation was aborted"', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    fetchRpc.mockResolvedValueOnce(htmlResponse(APP_HTML))
+    fetchRpc.mockImplementationOnce(async (_url, opts) => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: () => new Promise<{ done: boolean; value?: Uint8Array }>((_resolve, reject) => {
+            opts.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted', 'AbortError'))
+            }, { once: true })
+          }),
+          cancel: async () => undefined,
+          releaseLock: () => undefined
+        })
+      }
+    }) as unknown as Response)
+
+    const events: GeminiWebTurnEvent[] = []
+    await sendAndStreamGeminiWebMessage({
+      accountId: 'acct',
+      conversationId: 'room-turn-4',
+      clientMessageId: 'msg-idle-timeout',
+      text: '@Gemini 你叫什么',
+      onEvent: (e) => events.push(e)
+    })
+
+    await vi.advanceTimersByTimeAsync(90_000)
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'stream' && e.done)).toBe(true))
+
+    expect(events.some((e) => e.type === 'accepted')).toBe(false)
+    const finalEvent = events.filter((e) => e.type === 'stream').at(-1)
+    expect(finalEvent).toMatchObject({
+      done: true,
+      error: { status: 504, message: 'Gemini Web timed out waiting for a response' }
+    })
+  })
+
+  it('aborts existing-session history loading cleanly with 499 ABORTED on explicit cancellation', async () => {
+    let historySignal: AbortSignal | undefined
+    fetchRpc.mockImplementationOnce((_url, opts) => new Promise<Response>((_resolve, reject) => {
+      historySignal = opts.signal ?? undefined
+      opts.signal?.addEventListener('abort', () => {
+        reject(new DOMException('The operation was aborted', 'AbortError'))
+      }, { once: true })
+    }))
+
+    const run = sendAndStreamGeminiWebMessage({
+      accountId: 'acct',
+      conversationId: 'room-turn-5',
+      sessionId: 'c_existing123456',
+      clientMessageId: 'msg-history-cancel',
+      text: '@Gemini 你叫什么',
+      onEvent: () => undefined
+    })
+
+    await vi.waitFor(() => expect(historySignal).toBeDefined())
+    cancelGeminiWebRun('acct')
+    await expect(run).rejects.toMatchObject({
+      status: 499,
+      code: 'ABORTED',
+      message: 'Gemini Web turn cancelled'
+    })
+    expect(historySignal?.aborted).toBe(true)
+    expect(fetchRpc).toHaveBeenCalledTimes(1)
+  })
+
+  it('wraps unexpected mid-stream AbortError with stream context instead of bare "The operation was aborted"', async () => {
+    fetchRpc.mockResolvedValueOnce(htmlResponse(APP_HTML))
+    fetchRpc.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: async () => {
+            throw new DOMException('The operation was aborted', 'AbortError')
+          },
+          cancel: async () => undefined,
+          releaseLock: () => undefined
+        })
+      }
+    } as unknown as Response)
+
+    const events: GeminiWebTurnEvent[] = []
+    await sendAndStreamGeminiWebMessage({
+      accountId: 'acct',
+      conversationId: 'room-turn-6',
+      clientMessageId: 'msg-unexpected-abort',
+      text: '@Gemini 你叫什么',
+      onEvent: (e) => events.push(e)
+    })
+
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'stream' && e.done)).toBe(true))
+    const finalEvent = events.filter((e) => e.type === 'stream').at(-1)
+    expect(finalEvent).toMatchObject({
+      done: true,
+      error: { status: 502, message: 'Gemini Web response stream was aborted unexpectedly' }
+    })
+  })
+})

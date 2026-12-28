@@ -1,15 +1,15 @@
 > [!NOTE]
 > **BotArk Linux 服务器与统一调度版 — [Sansi-34/botark](https://github.com/Sansi-34/botark)**
 >
-> 基于 MIT 开源项目 [qybaihe/botark](https://github.com/qybaihe/botark) 维护的定制分支（已同步上游至 `v0.26.0`），专注于 **Linux 服务器部署运维** 与 **单入口常驻多 Agent 统一调度（MCP + REST API）**，让你用一个主控 Agent 统一管理与调度多个平台的 AI 资源。
+> 基于 MIT 开源项目 [qybaihe/botark](https://github.com/qybaihe/botark) 维护的定制分支（已同步上游至 `v0.29.0+`），专注于 **Linux 服务器部署运维** 与 **单入口常驻多 Agent 统一调度（MCP + REST API）**，让你用一个主控 Agent 统一管理与调度多个平台的 AI 资源。
 >
 > **核心增强**
 > - **服务器部署与运维套件（[`deploy/`](../../deploy/) · [中文指南](../../deploy/README.md)）**：`Dockerfile`（含条件式 `HEALTHCHECK`）、`docker-compose.yml`（Xvfb + Fluxbox + 仅限回环的 noVNC）、`systemd` 模板与 `.env.example`
-> - **常驻统一调度网关（MCP + REST）**：保留上游 `v0.26.0+` 的全部新能力（多 Token 作用域隔离、按类别审批、审计日志、沙盒计算型 Mini Apps、Named Cloudflare Tunnel + Access JWT、定时任务、离线队列、群聊分支与导出、PeerSync 与自建密文中继），并扩展 REST 接口（`GET /api/agents`、`POST /api/tasks`、`GET /api/tasks/:id`），与 `/mcp` 共享同一套鉴权、白名单、类别审批与审计链路
+> - **常驻统一调度网关（MCP + REST）**：保留上游 `v0.29.0+` 的全部新能力（一键 Tailscale / Named Cloudflare Tunnel + Access JWT、房间检查与 `stop_run`、多 Token 作用域隔离、按类别审批与目录自动审批规则、审计日志、沙盒计算型 Mini Apps、本地 Projects、系统托盘常驻、房间防死循环上限、配额健康聚合、Bloub 动画头像、Orca 进群聊、PeerSync 与自建密文中继），并扩展 REST 接口（`GET /api/agents`、`POST /api/tasks`、`GET /api/tasks/:id`），与 `/mcp` 共享同一套鉴权、白名单、类别审批与审计链路
 > - **5 大平台统一注册层**：支持 **Grok Bot**、**Hermes**、**Google Gemini (API)**、**ChatGPT Dot** 与 **Meta Muse**
-> - **一键 Linux 打包发布（[`linux-release.yml`](../../.github/workflows/linux-release.yml)）**：快速构建 `.deb`、`.AppImage`、`latest-linux.yml` 与 `SHA256SUMS.txt` · [下载最新定制版 `linux-v0.26.0-custom.1`](https://github.com/Sansi-34/botark/releases/tag/linux-v0.26.0-custom.1)
+> - **一键 Linux 打包发布（[`linux-release.yml`](../../.github/workflows/linux-release.yml)）**：快速构建 `.deb`、`.AppImage`、`latest-linux.yml` 与 `SHA256SUMS.txt` · [下载最新定制版 `linux-v0.29.0-custom.1`](https://github.com/Sansi-34/botark/releases/tag/linux-v0.29.0-custom.1)
 >
-> **已回馈并合入上游的 PR**：[#186](https://github.com/qybaihe/botark/pull/186)（Linux AppImage 便携模式与 `.deb` 自动更新降级）· [#193](https://github.com/qybaihe/botark/pull/193)（跨平台 `cloudflared` 安装指引）· [#213](https://github.com/qybaihe/botark/pull/213)（常驻 MCP 网关与 `/healthz`）
+> **已回馈并合入上游的 PR（8 项）**：[#186](https://github.com/qybaihe/botark/pull/186)（Linux AppImage 便携模式）· [#193](https://github.com/qybaihe/botark/pull/193)（`cloudflared` 安装指引）· [#213](https://github.com/qybaihe/botark/pull/213)（常驻 MCP 网关与 `/healthz`）· [#319](https://github.com/qybaihe/botark/pull/319)（测试 Locale 隔离）· [#320](https://github.com/qybaihe/botark/pull/320)（Windows 权限测试修复）· [#321](https://github.com/qybaihe/botark/pull/321)（无头常驻模式文档）· [#344](https://github.com/qybaihe/botark/pull/344)（Gemini Web `<FollowUp/>` 解析）· [#345](https://github.com/qybaihe/botark/pull/345)（Gemini Web 群聊流式超时与中止分类）
 >
 > *保留原项目 [LICENSE](../../LICENSE)（MIT）及上游文档见下方。*
 

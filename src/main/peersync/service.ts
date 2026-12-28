@@ -14,7 +14,13 @@ import { RelayClient, RelayPeerSocket } from './relay/client'
 import { RelayConfigStore, type RelayStateView } from './relay-config'
 import { normalizeRelayUrl } from './relay/url'
 import { PEER_SOCKET_OPEN, type PeerSocket } from './socket'
-import { MOBILE_SYNC_PORT, assertDialableAddress } from './endpoints'
+import { MOBILE_SYNC_PORT, assertDialableAddress, parsePeerEndpoint } from './endpoints'
+import {
+  ListenPortStore,
+  formatPeerEndpoint,
+  peerSyncListenPorts,
+  peerSyncRecoveryPorts
+} from './listen-port'
 import { acceptRemoteTrigger, ISOLATED_DISPATCH_TIMEOUT_MS, runIsolatedDispatch } from './bot-runner'
 import { createIsolatedModel, DEFAULT_ISOLATED_PLATFORM, isolatedAdapterReason } from './isolated-adapters'
 import { BotCertStore } from './bot-cert-store'
@@ -47,6 +53,7 @@ import {
   HANDSHAKE_TIMEOUT_MS,
   IP_ATTEMPT_LIMIT,
   IP_ATTEMPT_WINDOW_MS,
+  IP_UPGRADE_LIMIT,
   MAX_CONCURRENT_HANDSHAKES,
   OUTBOX_BUFFER_CAP,
   OUTBOX_PER_PEER,
@@ -54,6 +61,10 @@ import {
   PEER_SYNC_MAX_PAYLOAD,
   PEER_SYNC_PATH,
   PEER_SYNC_PORT,
+  PEER_SYNC_RECOVERY_BACKOFF_BASE_MS,
+  PEER_SYNC_RECOVERY_BACKOFF_MAX_MS,
+  PEER_SYNC_RECOVERY_BATCH,
+  PEER_SYNC_RECOVERY_TIMEOUT_MS,
   outboxMaySend
 } from './limits'
 import { PeerStore } from './peer-store'
@@ -130,17 +141,33 @@ export function redialDelayMs(attempt: number, overRelay: boolean): number {
   return Math.min(REDIAL_MAX_MS, 40 + attempt * 80)
 }
 
+/**
+ * Wait before the next fallback-port sweep for one peer. The saved endpoint is still
+ * retried at the redial pace. Only the sweep backs off, so co-located listeners
+ * see about one stray probe a minute from a peer that stays offline.
+ */
+export function recoverySweepDelayMs(attempt: number, random: () => number = Math.random): number {
+  const base = Math.min(PEER_SYNC_RECOVERY_BACKOFF_MAX_MS, PEER_SYNC_RECOVERY_BACKOFF_BASE_MS * 2 ** attempt)
+  return base + Math.floor(base * 0.25 * random())
+}
+
 export class PeerSyncService {
   private readonly files: PeerFiles
   private readonly store: PeerStore
+  private readonly listenPorts: ListenPortStore
   private readonly now: () => number
+  /** Every direct upgrade: per-IP rate plus the concurrent handshake cap. */
   private readonly admission: HandshakeAdmission
+  /** Pairing attempts only, so reconnect traffic cannot lock a new peer out of an invite. */
+  private readonly pairAdmission: HandshakeAdmission
   private readonly links = new Map<string, Link>()
   private readonly pendingAccept = new Set<string>()
   private readonly dialing = new Set<string>()
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
   /** At most one pending redial per peer. */
   private readonly redialTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Fallback-port sweeps already made for an unreachable peer, on the monotonic clock. */
+  private readonly recoverySweeps = new Map<string, { attempt: number; nextAt: number }>()
   private readonly backpressureTimers = new Map<string, ReturnType<typeof setTimeout>>()
   /** Sockets still inside pairing or reconnect, inbound and outbound. */
   private readonly handshakes = new Set<PeerSocket>()
@@ -184,11 +211,13 @@ export class PeerSyncService {
   constructor(private readonly options: PeerSyncServiceOptions) {
     this.now = options.now ?? Date.now
     this.store = options.store ?? new PeerStore(options.directory, { now: this.now })
+    this.listenPorts = new ListenPortStore(options.directory)
     this.files = new PeerFiles(options.directory, {
       onDurable: () => this.deliverPendingAcks(),
       flushDelayMs: options.flushDelayMs
     })
-    this.admission = new HandshakeAdmission(this.now, IP_ATTEMPT_LIMIT, IP_ATTEMPT_WINDOW_MS, MAX_CONCURRENT_HANDSHAKES)
+    this.admission = new HandshakeAdmission(this.now, IP_UPGRADE_LIMIT, IP_ATTEMPT_WINDOW_MS, MAX_CONCURRENT_HANDSHAKES)
+    this.pairAdmission = new HandshakeAdmission(this.now, IP_ATTEMPT_LIMIT, IP_ATTEMPT_WINDOW_MS)
     this.relayStore = new RelayConfigStore(options.directory)
     if (options.relayUrl !== undefined || options.relayEnabled !== undefined) {
       this.relayStore.save(options.relayEnabled === true, options.relayUrl ?? null)
@@ -244,6 +273,10 @@ export class PeerSyncService {
       flushDelayMs: options.flushDelayMs ?? 50,
       onDurable: () => this.deliverPendingRoomAcks()
     })
+  }
+
+  hasRoom(roomId: string): boolean {
+    return this.rooms.has(roomId)
   }
 
   getState(): PeerSyncStateView {
@@ -351,33 +384,12 @@ export class PeerSyncService {
       perMessageDeflate: false,
       skipUTF8Validation: true
     })
-    const boundHosts: string[] = []
     let port = requested
-    let firstBindError: unknown = null
+    let boundHosts: string[] = []
     try {
-      for (const host of hosts) {
-        const server = createServer((_req, res) => {
-          res.writeHead(404)
-          res.end()
-        })
-        server.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head))
-        const targetPort = boundHosts.length > 0 ? port : requested
-        try {
-          // Later hosts share the port the first successful bind actually received.
-          port = await listen(server, targetPort, host)
-          this.http.push(server)
-          boundHosts.push(host)
-        } catch (error) {
-          server.removeAllListeners()
-          server.close()
-          if (firstBindError === null) firstBindError = error
-          console.warn(`[peersync] skipping bind ${host}:${targetPort}`, error instanceof Error ? error.message : error)
-        }
-      }
-      if (boundHosts.length === 0) {
-        if (firstBindError !== null) throw firstBindError
-        throw new PeerSyncError('dial', 'PeerSync found no LAN or Tailscale address to bind')
-      }
+      const opened = await this.bindListenPort(hosts, requested)
+      port = opened.port
+      boundHosts = opened.hosts
     } catch (error) {
       await this.closeListeners()
       if (this.generation === generation) {
@@ -393,12 +405,16 @@ export class PeerSyncService {
     }
     this.port = port
     this.hosts = boundHosts
+    // Port 0 asks the OS for a throwaway port, which is not worth remembering.
+    if (requested !== 0) this.listenPorts.save(port)
     this.running = true
     this.dispatchAbort = new AbortController()
     await this.enqueueRelay(() => this.syncRelay())
     for (const peer of this.store.listPeers()) {
       if (peer.status === 'revoked') continue
-      if (this.options.identity.peerId < peer.peerId) void this.dialPeer(peer.peerId).catch(() => undefined)
+      if (this.options.identity.peerId < peer.peerId) {
+        void this.dialPeer(peer.peerId).catch(() => this.scheduleRedial(peer.peerId))
+      }
     }
     return this.publish()
   }
@@ -412,10 +428,12 @@ export class PeerSyncService {
     this.dialAbort.abort()
     this.dialAbort = new AbortController()
     this.admission.reset()
+    this.pairAdmission.reset()
     this.dropInvite()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
     this.redialTimers.clear()
+    this.recoverySweeps.clear()
     this.backpressureTimers.clear()
     for (const ws of this.handshakes) terminateQuietly(ws)
     this.handshakes.clear()
@@ -466,6 +484,9 @@ export class PeerSyncService {
     this.assertRunning()
     if (this.relayStore.get().enabled && !this.relayReady()) await this.syncRelay()
     const invite = decodeInvite(token, { now: this.now() })
+    if (invite.peerId === this.options.identity.peerId) {
+      throw new PeerSyncError('handshake', 'Refusing to pair this desktop with itself')
+    }
     const revoked = this.store.getPeer(invite.peerId)
     if (revoked?.status === 'revoked') throw new PeerSyncError('peer-revoked', 'Refusing to dial a revoked peer')
     if (invite.endpoints.length === 0 && !this.relayReady()) {
@@ -523,6 +544,7 @@ export class PeerSyncService {
     if (!peer) throw new PeerSyncError('peer-not-found', 'Peer was not found')
     this.store.revokePeer(peerId, this.now())
     this.forgetPeerQueue(peerId)
+    this.recoverySweeps.delete(peerId)
     const link = this.links.get(peerId)
     if (link) {
       try {
@@ -915,60 +937,18 @@ export class PeerSyncService {
     this.dialing.add(peerId)
     try {
       let last: unknown
+      const unanswered: string[] = []
       for (const endpoint of peer.endpoints) {
         try {
-          const target = await resolveDialTarget(endpoint, {
-            resolveHost: this.options.resolveHost,
-            allowLoopback: this.options.allowLoopback === true
-          })
-          const generation = this.generation
-          const signal = this.dialAbort.signal
-          const ws = await openSocket(target.url, {
-            signal,
-            timeoutMs: this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
-          })
-          if (!this.stillRunning(generation)) {
-            terminateQuietly(ws)
-            throw new PeerSyncError('dial', 'Dial aborted')
-          }
-          const releaseHandshake = this.holdHandshake(ws)
-          const frames = new FrameQueue(ws)
-          try {
-            const built = buildReconnectMsg1({
-              identity: this.options.identity,
-              remoteStatic: staticKey,
-              remotePeerId: peerId,
-              localEndpoints: this.endpointHints(),
-              transportNonce: this.options.transportNonce
-            })
-            sendBinary(ws, encodeUtf8({ v: 1, type: 'reconnect' }))
-            sendBinary(ws, built.message)
-            const reply = await frames.next(HANDSHAKE_TIMEOUT_MS)
-            const open = finishReconnectInitiator(built.session, reply, {
-              remoteStatic: staticKey,
-              remoteSignPub: signPub,
-              remotePeerId: peerId
-            })
-            const trailing = frames.drain()
-            if (!this.stillRunning(generation)) {
-              open.send.destroy()
-              open.recv.destroy()
-              terminateQuietly(ws)
-              throw new PeerSyncError('dial', 'Dial aborted')
-            }
-            this.remember(open)
-            this.adopt(ws, open, true, generation, trailing, 'direct')
-            return
-          } catch (error) {
-            frames.close()
-            ws.close()
-            last = error
-          } finally {
-            releaseHandshake()
-          }
+          await this.tryReconnect(peerId, endpoint, staticKey, signPub, this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS)
+          return
         } catch (error) {
           last = error
+          if (shouldProbeFallbackPorts(error)) unanswered.push(endpoint)
         }
+      }
+      if (unanswered.length > 0 && this.claimRecoverySweep(peerId)) {
+        if (await this.sweepFallbackPorts(peerId, unanswered, staticKey, signPub)) return
       }
       if (this.links.get(peerId)?.via === 'relay') return
       if ((this.relayReady() || this.peerRelayHints.has(peerId)) && this.relayInitiator(peerId)) {
@@ -983,6 +963,48 @@ export class PeerSyncService {
     } finally {
       this.dialing.delete(peerId)
     }
+  }
+
+  /** True when this peer's backoff allows another fallback-port sweep, which it then counts. */
+  private claimRecoverySweep(peerId: string): boolean {
+    const now = performance.now()
+    const previous = this.recoverySweeps.get(peerId)
+    if (previous && now < previous.nextAt) return false
+    const attempt = previous?.attempt ?? 0
+    this.recoverySweeps.set(peerId, { attempt: attempt + 1, nextAt: now + recoverySweepDelayMs(attempt) })
+    return true
+  }
+
+  /**
+   * Look for a peer that moved to another port on the same host. Ports are probed in
+   * small batches so a host that drops packets costs a few timeouts, not one per port.
+   * Only the pinned peer can finish the handshake, so one port per host can win.
+   */
+  private async sweepFallbackPorts(
+    peerId: string,
+    unanswered: readonly string[],
+    staticKey: Uint8Array,
+    signPub: Uint8Array
+  ): Promise<boolean> {
+    const generation = this.generation
+    const stored = this.store.getPeer(peerId)?.endpoints ?? unanswered
+    for (const ports of recoveryEndpointsByHost(unanswered, [...stored, ...this.occupiedEndpoints(peerId)])) {
+      for (let start = 0; start < ports.length; start += PEER_SYNC_RECOVERY_BATCH) {
+        if (!this.stillRunning(generation) || this.links.get(peerId)?.via === 'direct') return true
+        const results = await Promise.allSettled(ports.slice(start, start + PEER_SYNC_RECOVERY_BATCH).map(
+          (endpoint) => this.tryReconnect(peerId, endpoint, staticKey, signPub, PEER_SYNC_RECOVERY_TIMEOUT_MS, PEER_SYNC_RECOVERY_TIMEOUT_MS)
+        ))
+        if (results.some((result) => result.status === 'fulfilled')) return true
+      }
+    }
+    return false
+  }
+
+  /** Endpoints that cannot belong to `peerId`: other peers with a live direct link. */
+  private occupiedEndpoints(peerId: string): string[] {
+    return [...this.links.values()]
+      .filter((link) => link.via === 'direct' && link.peerId !== peerId)
+      .flatMap((link) => [...(this.store.getPeer(link.peerId)?.endpoints ?? [])])
   }
 
   private onUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -1016,15 +1038,18 @@ export class PeerSyncService {
       socket.off('close', finish)
       socket.off('error', finish)
       const frames = new FrameQueue(ws)
-      void this.handshake(ws, frames, 'direct').finally(finish).catch(() => undefined)
+      void this.handshake(ws, frames, 'direct', ip).finally(finish).catch(() => undefined)
     })
   }
 
-  private async handshake(ws: PeerSocket, frames: FrameQueue, via: 'direct' | 'relay'): Promise<void> {
+  private async handshake(ws: PeerSocket, frames: FrameQueue, via: 'direct' | 'relay', ip?: string): Promise<void> {
     const releaseHandshake = this.holdHandshake(ws)
     try {
       const headerBytes = await frames.next(HANDSHAKE_TIMEOUT_MS)
       const header = decodeHeader(headerBytes)
+      if (header === 'pair' && ip !== undefined && !this.pairAdmission.tryCharge(ip)) {
+        throw new PeerSyncError('rate-limited', 'Too many pairing attempts from this address')
+      }
       const msg1 = await frames.next(HANDSHAKE_TIMEOUT_MS)
       if (header === 'pair') await this.acceptPairing(ws, msg1, frames, via)
       else await this.acceptReconnect(ws, msg1, frames, via)
@@ -1074,6 +1099,11 @@ export class PeerSyncService {
     } catch (error) {
       opened.session.destroy()
       throw error
+    }
+    if (finished.session.peerId === this.options.identity.peerId) {
+      finished.session.send.destroy()
+      finished.session.recv.destroy()
+      throw new PeerSyncError('handshake', 'Refusing to pair this desktop with itself')
     }
     const existing = this.store.getPeer(finished.session.peerId)
     if (existing?.status === 'revoked') {
@@ -1192,6 +1222,7 @@ export class PeerSyncService {
       this.dropLink(open.peerId, existing.socket)
     }
     this.links.set(open.peerId, link)
+    if (via === 'direct') this.recoverySweeps.delete(open.peerId)
     this.files.setCaps(open.peerId, open.caps)
     this.rooms.resync(open.peerId)
     this.maybeSendRelayHint(link)
@@ -1627,7 +1658,9 @@ export class PeerSyncService {
     if (!this.running) return
     for (const peer of this.store.listPeers()) {
       if (peer.status === 'revoked' || this.links.has(peer.peerId)) continue
-      if (this.options.identity.peerId < peer.peerId) void this.dialPeer(peer.peerId).catch(() => undefined)
+      if (this.options.identity.peerId < peer.peerId) {
+        void this.dialPeer(peer.peerId).catch(() => this.scheduleRedial(peer.peerId))
+      }
     }
   }
 
@@ -1688,12 +1721,118 @@ export class PeerSyncService {
     }
   }
 
-  private async closeListeners(): Promise<void> {
-    const sockets = this.wss
-    this.wss = null
+  /**
+   * Bind every host on one port. Later hosts share the port the first success received.
+   * A host that fails is skipped. Fallback to another port runs only when every bind
+   * failed with EADDRINUSE, or when the port was only a saved hint. Port 0 stays a
+   * single OS-assigned attempt.
+   */
+  private async bindListenPort(hosts: readonly string[], requested: number): Promise<{ port: number; hosts: string[] }> {
+    const candidates = peerSyncListenPorts(requested, requested === 0 ? null : this.listenPorts.load())
+    let lastError: unknown = null
+    for (const candidate of candidates) {
+      await this.closeHttpServers()
+      const boundHosts: string[] = []
+      let port = candidate
+      let firstBindError: unknown = null
+      let onlyAddrInUse = hosts.length > 0
+      for (const host of hosts) {
+        const server = createServer((_req, res) => {
+          res.writeHead(404)
+          res.end()
+        })
+        server.on('upgrade', (req, socket, head) => this.onUpgrade(req, socket, head))
+        const targetPort = boundHosts.length > 0 ? port : candidate
+        try {
+          port = await listen(server, targetPort, host)
+          this.http.push(server)
+          boundHosts.push(host)
+        } catch (error) {
+          server.removeAllListeners()
+          server.close()
+          if (firstBindError === null) firstBindError = error
+          if (!isAddrInUse(error)) onlyAddrInUse = false
+          console.warn(`[peersync] skipping bind ${host}:${targetPort}`, error instanceof Error ? error.message : error)
+        }
+      }
+      if (boundHosts.length > 0) return { port, hosts: boundHosts }
+      lastError = firstBindError
+      const savedHint = candidate !== requested && candidate === candidates[0]
+      if ((!onlyAddrInUse && !savedHint) || candidate === 0) {
+        if (firstBindError !== null) throw firstBindError
+        throw new PeerSyncError('dial', 'PeerSync found no LAN or Tailscale address to bind')
+      }
+    }
+    if (lastError !== null) throw lastError
+    throw new PeerSyncError('dial', 'PeerSync found no LAN or Tailscale address to bind')
+  }
+
+  private async tryReconnect(
+    peerId: string,
+    endpoint: string,
+    staticKey: Uint8Array,
+    signPub: Uint8Array,
+    timeoutMs: number,
+    replyTimeoutMs = HANDSHAKE_TIMEOUT_MS
+  ): Promise<void> {
+    const target = await resolveDialTarget(endpoint, {
+      resolveHost: this.options.resolveHost,
+      allowLoopback: this.options.allowLoopback === true
+    })
+    if (target.port === this.port && this.hosts.includes(target.address)) throw new OwnListenerError()
+    const generation = this.generation
+    const signal = this.dialAbort.signal
+    const ws = await openSocket(target.url, { signal, timeoutMs })
+    if (!this.stillRunning(generation)) {
+      terminateQuietly(ws)
+      throw new PeerSyncError('dial', 'Dial aborted')
+    }
+    const releaseHandshake = this.holdHandshake(ws)
+    const frames = new FrameQueue(ws)
+    try {
+      const built = buildReconnectMsg1({
+        identity: this.options.identity,
+        remoteStatic: staticKey,
+        remotePeerId: peerId,
+        localEndpoints: this.endpointHints(),
+        transportNonce: this.options.transportNonce
+      })
+      sendBinary(ws, encodeUtf8({ v: 1, type: 'reconnect' }))
+      sendBinary(ws, built.message)
+      const reply = await frames.next(replyTimeoutMs)
+      const open = finishReconnectInitiator(built.session, reply, {
+        remoteStatic: staticKey,
+        remoteSignPub: signPub,
+        remotePeerId: peerId
+      })
+      const trailing = frames.drain()
+      if (!this.stillRunning(generation)) {
+        open.send.destroy()
+        open.recv.destroy()
+        terminateQuietly(ws)
+        throw new PeerSyncError('dial', 'Dial aborted')
+      }
+      this.remember(open)
+      this.adopt(ws, open, true, generation, trailing, 'direct')
+    } catch (error) {
+      frames.close()
+      ws.close()
+      throw error
+    } finally {
+      releaseHandshake()
+    }
+  }
+
+  private async closeHttpServers(): Promise<void> {
     await Promise.all(this.http.splice(0).map((server) => new Promise<void>((resolve) => {
       server.close(() => resolve())
     })))
+  }
+
+  private async closeListeners(): Promise<void> {
+    const sockets = this.wss
+    this.wss = null
+    await this.closeHttpServers()
     if (sockets) await new Promise<void>((resolve) => sockets.close(() => resolve()))
   }
 
@@ -1802,6 +1941,20 @@ export class FrameQueue {
   }
 }
 
+/** Nothing answered. A firewall that drops packets looks like this instead of a refused port. */
+class DialTimeoutError extends PeerSyncError {
+  constructor() {
+    super('dial', 'Dial timed out')
+  }
+}
+
+/** The endpoint is this desktop's own listener, so the peer has to be somewhere else. */
+class OwnListenerError extends PeerSyncError {
+  constructor() {
+    super('dial', 'Endpoint is this desktop\'s own listener')
+  }
+}
+
 export function openSocket(
   url: string,
   options?: { signal?: AbortSignal; timeoutMs?: number }
@@ -1820,7 +1973,7 @@ export function openSocket(
     const timer = setTimeout(() => {
       cleanup()
       terminateQuietly(ws)
-      reject(new PeerSyncError('dial', 'Dial timed out'))
+      reject(new DialTimeoutError())
     }, timeoutMs)
     const onAbort = () => {
       cleanup()
@@ -1833,7 +1986,8 @@ export function openSocket(
     }
     const onError = (error: Error) => {
       cleanup()
-      reject(error)
+      // `ws` runs its own timer for the same limit, and either one can fire first.
+      reject(error.message === 'Opening handshake has timed out' ? new DialTimeoutError() : error)
     }
     function cleanup(): void {
       clearTimeout(timer)
@@ -1884,6 +2038,37 @@ function listen(server: HttpServer, port: number, host: string): Promise<number>
 function remoteAddress(address: string | undefined): string {
   if (!address) return 'unknown'
   return address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address
+}
+
+function isAddrInUse(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === 'EADDRINUSE'
+}
+
+function shouldProbeFallbackPorts(error: unknown): boolean {
+  if (isAddrInUse(error)) return false
+  if (error instanceof DialTimeoutError || error instanceof OwnListenerError) return true
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH') return true
+  const message = error instanceof Error ? error.message : ''
+  if (/ECONNREFUSED|ECONNRESET|EHOSTUNREACH/.test(message)) return true
+  // The saved port accepted a socket, but the pinned peer was not the listener.
+  return error instanceof PeerSyncError && error.code === 'handshake'
+}
+
+/** Fallback ports to probe, grouped by host, without the `known` endpoints. */
+function recoveryEndpointsByHost(unanswered: readonly string[], known: readonly string[]): string[][] {
+  const seen = new Set(known)
+  const hosts = new Set<string>()
+  for (const endpoint of unanswered) {
+    try {
+      hosts.add(parsePeerEndpoint(endpoint).host)
+    } catch {
+      /* a malformed hint has no host to probe */
+    }
+  }
+  return [...hosts].map((host) => peerSyncRecoveryPorts()
+    .map((port) => formatPeerEndpoint(host, port))
+    .filter((endpoint) => !seen.has(endpoint)))
 }
 
 function toBytes(data: RawData | Uint8Array): Uint8Array {

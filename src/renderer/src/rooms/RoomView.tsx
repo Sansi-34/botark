@@ -48,6 +48,7 @@ import {
   ArkRelayOrbSvg,
   ArkSlackWeaveSvg
 } from '@/components/ui/ArkGlyphs'
+import { AgentAvatar } from '@/avatars/AgentAvatar'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { NumberStepper } from '@/components/ui/Controls'
@@ -84,6 +85,7 @@ import { BranchSourceBadge, RoomBranchBanner, SendConclusionDialog } from './Roo
 import { canBranchRoom } from './roomBranch'
 import { RoomGoalStrip } from './RoomGoalStrip'
 import { exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
+import { resolveRoomRelayCaps, type RoomRelayPauseReason } from './roomRelayCaps'
 import {
   addRoom,
   branchRoom,
@@ -683,14 +685,17 @@ export const RoomMessageRow = memo(function RoomMessageRow({
   return (
     <article className="group mx-auto flex w-full max-w-[780px] items-start gap-3 animate-veil-in">
       <div className="pt-0.5">
-        <BotAvatar
-          emoji={bot?.emoji ?? '🤖'}
-          seed={bot?.id ?? member?.botId ?? message.author}
+        <AgentAvatar
+          botId={member?.botId ?? bot?.id ?? message.author}
+          name={message.author}
           avatar={bot?.avatar}
-          avatarShape={bot?.avatarShape}
-          avatarColor={bot?.avatarColor}
           platformId={member?.platform}
-          size="sm"
+          state={isLive ? 'speak' : 'idle'}
+          focal={isLive}
+          focalPriority="room-stage"
+          animate={isLive}
+          size={28}
+          ringClassName="ring-main"
         />
       </div>
       <div className="min-w-0 flex-1">
@@ -804,6 +809,35 @@ export function RoomRoundLimitBanner({ roomId, rounds }: { roomId: string; round
       className="press rounded-full border border-accent-600/30 bg-accent-50 px-2.5 py-0.5 text-[11.5px] font-medium text-accent-600 hover:bg-accent-100"
     >
       {t('Continue for {count} more rounds', { count: rounds })}
+    </button>
+  )
+}
+
+export function RoomRelayPauseBanner({
+  roomId,
+  reason,
+  maxRelayHops
+}: {
+  roomId: string
+  reason: RoomRelayPauseReason
+  maxRelayHops: number
+}) {
+  const t = useT()
+  const label =
+    reason === 'max-relay-hops'
+      ? t('Continue for {count} more relays', { count: maxRelayHops })
+      : reason === 'max-revisits'
+        ? t('Continue with a fresh chain')
+        : t('Allow hand-back and continue')
+  return (
+    <button
+      type="button"
+      data-testid="room-continue-relay"
+      onClick={() => void continueRoom(roomId)}
+      title={t('Resume from where the room paused without changing the brief')}
+      className="press rounded-full border border-accent-600/30 bg-accent-50 px-2.5 py-0.5 text-[11.5px] font-medium text-accent-600 hover:bg-accent-100"
+    >
+      {label}
     </button>
   )
 }
@@ -962,8 +996,8 @@ export function RoomView({ id }: { id: string }) {
       externalAudiences: audience ? { [id]: audience } : undefined
     })
   )
-  const handleBranch = useCallback((messageId: string) => {
-    const created = branchRoom(id, messageId)
+  const handleBranch = useCallback(async (messageId: string) => {
+    const created = await branchRoom(id, messageId)
     if (created) selectBot(created.id)
   }, [id, selectBot])
 
@@ -991,7 +1025,7 @@ export function RoomView({ id }: { id: string }) {
       : []
 
   const recipient = room?.members.find((m) => m.botId === room.coordinatorId)?.name ?? room?.title ?? ''
-  const prompts = usePromptSlashMenu(textareaRef, text, setText, resize, recipient, mentionCandidates.length > 0)
+  const prompts = usePromptSlashMenu(textareaRef, text, setText, resize, recipient, mentionCandidates.length > 0, id)
   if (!room) return <CreateRoom />
 
   // Sending is gated while attachment files are still being read, so a brief
@@ -1046,6 +1080,9 @@ export function RoomView({ id }: { id: string }) {
     : room.finalId
       ? desktopCopy("已定稿", "Finalized")
       : desktopCopy("{0} 位成员", "{0} Members", [room.members.length])
+  const relayCaps = resolveRoomRelayCaps(room)
+  const relayHops = room.relayChain?.hops ?? 0
+  const showIdleRelayHops = !speaker && room.mode === 'auto' && relayHops > 0
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
@@ -1055,18 +1092,35 @@ export function RoomView({ id }: { id: string }) {
           {speaker && !speakerReplyVisible ? (
             <span
               role="status"
+              data-testid="room-relay-status"
               className="hidden min-w-0 truncate text-[12px] shimmer-text sm:inline"
             >
-              {progress ? `${progress.turn}/${progress.limit} · ` : ''}@{speaker}{desktopCopy(" 思考中…", " Thinking…")}</span>
-          ) : slackLabel ? (
-            <span
-              title={desktopCopy("已映射 Slack {0}", "Linked Slack: {0}", [(slackLabel)])}
-              className="hidden max-w-36 items-center gap-1 truncate rounded-full bg-hover px-2.5 py-1 text-[11.5px] text-ink-secondary lg:inline-flex"
-            >
-              <ArkSlackWeaveSvg className="size-3 text-accent-600" />
-              <span className="truncate">{slackLabel}</span>
-            </span>
-          ) : null}
+              {progress ? `${progress.turn}/${progress.limit} · ` : ''}
+              {room.mode === 'auto' && progress?.relayHop !== undefined && progress.relayHopLimit !== undefined
+                ? `${t('Relay {hops}/{max}', { hops: progress.relayHop, max: progress.relayHopLimit })} · `
+                : ''}
+              @{speaker}{desktopCopy(" 思考中…", " Thinking…")}</span>
+          ) : (
+            <>
+              {showIdleRelayHops && (
+                <span
+                  data-testid="room-relay-hops"
+                  className="hidden shrink-0 items-center rounded-full bg-hover px-2.5 py-1 text-[11.5px] text-ink-secondary tabular-nums sm:inline-flex"
+                >
+                  {t('Relay {hops}/{max}', { hops: relayHops, max: relayCaps.maxRelayHops })}
+                </span>
+              )}
+              {slackLabel ? (
+                <span
+                  title={desktopCopy("已映射 Slack {0}", "Linked Slack: {0}", [(slackLabel)])}
+                  className="hidden max-w-36 items-center gap-1 truncate rounded-full bg-hover px-2.5 py-1 text-[11.5px] text-ink-secondary lg:inline-flex"
+                >
+                  <ArkSlackWeaveSvg className="size-3 text-accent-600" />
+                  <span className="truncate">{slackLabel}</span>
+                </span>
+              ) : null}
+            </>
+          )}
         </div>
 
         {/* Center Grok Floating Capsule */}
@@ -1173,7 +1227,15 @@ export function RoomView({ id }: { id: string }) {
             {desktopNotice(error)}
           </p>
           {!speaker && roundLimitPause ? (
-            <RoomRoundLimitBanner roomId={id} rounds={room.limit} />
+            roundLimitPause.reason && roundLimitPause.reason !== 'round-limit' ? (
+              <RoomRelayPauseBanner
+                roomId={id}
+                reason={roundLimitPause.reason}
+                maxRelayHops={relayCaps.maxRelayHops}
+              />
+            ) : (
+              <RoomRoundLimitBanner roomId={id} rounds={room.limit} />
+            )
           ) : !speaker && room.brief.trim() ? (
             <button
               type="button"
@@ -1258,15 +1320,16 @@ export function RoomView({ id }: { id: string }) {
 
             {speaker && !speakerReplyVisible && (
               <div className="mx-auto flex w-full max-w-[780px] items-center gap-3 animate-veil-in">
-                <BotAvatar
-                  emoji={speakingBot?.emoji ?? '🤖'}
-                  seed={speakingBot?.id ?? speakingMember?.botId ?? speaker}
+                <AgentAvatar
+                  botId={speakingMember?.botId ?? speakingBot?.id ?? speaker}
+                  name={speaker}
                   avatar={speakingBot?.avatar}
-                  avatarShape={speakingBot?.avatarShape}
-                  avatarColor={speakingBot?.avatarColor}
                   platformId={speakingMember?.platform}
-                  isWorking
-                  size="sm"
+                  state="think"
+                  focal
+                  focalPriority="room-stage"
+                  size={28}
+                  ringClassName="ring-main"
                 />
                 <div className="inline-flex items-center gap-2.5 rounded-2xl bg-bubble px-4 py-2.5">
                   <span className="text-[13px] shimmer-text">@{speaker}{desktopCopy(" 正在回复…", " Replying…")}</span>
@@ -1314,14 +1377,13 @@ export function RoomView({ id }: { id: string }) {
                       active ? 'bg-hover text-ink' : 'text-ink-secondary hover:bg-hover'
                     )}
                   >
-                    <BotAvatar
-                      emoji={bot?.emoji ?? '🤖'}
-                      seed={bot?.id ?? m.botId}
+                    <AgentAvatar
+                      botId={m.botId}
+                      name={m.name}
                       avatar={bot?.avatar}
-                      avatarShape={bot?.avatarShape}
-                      avatarColor={bot?.avatarColor}
                       platformId={m.platform}
-                      size="xs"
+                      size={20}
+                      animate={false}
                     />
                     <span className="min-w-0 flex-1 truncate font-medium text-ink">
                       {m.name}
@@ -1383,6 +1445,7 @@ export function RoomView({ id }: { id: string }) {
                 recipient={roomRecipient(room, slackDestination ? `Slack ${slackDestination.channel}` : audience)}
                 hermesAccount={hermesAccount}
                 variant="popover"
+                external={Boolean(room.slackChannel || slackDestination || audience)}
                 append={(reference) => {
                   setReferences((prev) => [...prev, reference])
                   requestAnimationFrame(() => {

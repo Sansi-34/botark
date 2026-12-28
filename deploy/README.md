@@ -9,7 +9,7 @@
 
 1. **当前可立即实现的形态：** 使用 `Xvfb`（虚拟显示）+ `Fluxbox` + `dbus-run-session` 在 Linux 服务器常驻运行 BotArk，通过 **SSH 端口转发 + noVNC** 完成首次账号登录，数据持久化到 `/data/botark`（或 `/var/lib/botark`）。
 2. **统一调度接口现状：**
-   - 项目已内置基于 MCP Streamable HTTP 的调度服务端（`src/main/mcp/dispatchServer.ts`），现已同步上游 `v0.26.0`：提供 `list_agents`、`delegate_task`、`get_task_result`、`get_status` 工具，并支持多 Token 作用域隔离、按类别审批、审计日志、Named Cloudflare Tunnel + Cloudflare Access JWT 校验与 `/healthz` 存活探针（含 `#213` 已合入上游）。
+   - 项目已内置基于 MCP Streamable HTTP 的调度服务端（`src/main/mcp/dispatchServer.ts`），现已同步上游 `v0.29.0+`：提供 `list_agents`、`delegate_task`、`get_task_result`、`get_status`、房间检查与 `stop_run` 等工具，并支持多 Token 作用域隔离、按类别审批、审计日志、一键 Tailscale / Named Cloudflare Tunnel + Cloudflare Access JWT 校验与 `/healthz` 存活探针（含 `#213`、`#321` 已合入上游）。
    - **已在本 Fork 增强（REST API 兼容层）：** 在 `/mcp` 之外额外提供 `GET /api/agents`、`POST /api/tasks`、`GET /api/tasks/:task_id`，与 MCP 共用同一套 Bearer 鉴权、作用域、类别审批、审计日志、Cloudflare Access JWT 校验与中途撤销立即返回 `401`。
    - **已在本 Fork 增强（常驻网关模式环境变量）：** 支持 `BOTARK_DISPATCH_AUTOSTART=1`、`BOTARK_DISPATCH_PERSISTENT=1`（或 `BOTARK_DISPATCH_IDLE_TIMEOUT_MS`）、`BOTARK_DISPATCH_HOST`、`BOTARK_DISPATCH_PORT=18765`、`BOTARK_DISPATCH_TOKEN_SHA256=<64位哈希>`（仅在无头自启时生效，不干扰手动 UI 启动）。
    - **已在本 Fork 增强（多平台统一调度）：** 新增可插拔注册层 `src/main/mcp/dispatchProviders.ts`，目前统一接入 **Grok Bot**、**Hermes**、**Google Gemini (API)**、**ChatGPT Dot** 与 **Meta Muse** 五大平台（使用 `<platform>.<accountId>:<agentId>` 命名空间，保持原 Grok 目标 ID 100% 向后兼容；`list_agents` 会附带 `platform` 字段，单平台异常隔离且不暴露 API Key / Token）。
@@ -24,7 +24,7 @@
 
 ## 二、方式 A：Docker Compose 部署（推荐）
 
-> 说明：以下配置按 Ubuntu 24.04 + 上游已发布的 BotArk `.deb`（默认 `0.26.0`）编写，如需使用本 Fork 定制包（含 REST API 与 5 平台调度）请填写 `BOTARK_DEB_URL`。首次上线请在测试服务器验证后再投入长期使用。
+> 说明：以下配置按 Ubuntu 24.04 + 上游已发布的 BotArk `.deb`（默认 `0.29.0`）编写，如需使用本 Fork 定制包（含 REST API 与 5 平台调度）请填写 `BOTARK_DEB_URL`。首次上线请在测试服务器验证后再投入长期使用。
 
 ### 1. 准备环境变量
 

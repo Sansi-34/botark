@@ -613,7 +613,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       const { base, deviceToken } = await pairTestDevice(server)
       const wsBase = `${base.replace('http:', 'ws:')}/api/mobile/v1/ws?token=${deviceToken}`
       const legacy = new WebSocket(wsBase)
-      const patched = new WebSocket(`${wsBase}&caps=snapshot-patch-v1,orca-platform-v1`)
+      const patched = new WebSocket(`${wsBase}&caps=snapshot-patch-v1,orca-platform-v1,extended-platforms-v1`)
       const upgraded = new WebSocket(wsBase)
       sockets.push(legacy, patched, upgraded)
 
@@ -623,7 +623,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       patched.on('message', (raw) => patchedFrames.push(JSON.parse(String(raw))))
       await Promise.all([once(legacy, 'message'), once(patched, 'message'), once(upgraded, 'message')])
 
-      upgraded.send(JSON.stringify({ type: 'hello', capabilities: ['snapshot-patch-v1', 'orca-platform-v1'] }))
+      upgraded.send(JSON.stringify({ type: 'hello', capabilities: ['snapshot-patch-v1', 'orca-platform-v1', 'extended-platforms-v1'] }))
       await once(upgraded, 'message')
 
       server.updateSnapshot({
@@ -794,7 +794,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       }
       const legacy = connect()
       const patchOnly = connect('snapshot-patch-v1')
-      const orcaPatch = connect('snapshot-patch-v1,orca-platform-v1')
+      const orcaPatch = connect('snapshot-patch-v1,orca-platform-v1,extended-platforms-v1')
       const hello = connect()
       const clients = [legacy, patchOnly, orcaPatch, hello]
       await Promise.all(clients.map((c) => waitForFrames(c.frames, 1)))
@@ -952,7 +952,11 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
     const onCreateRoom = vi.fn(async (cmd: MobileRoomCreateCommand): Promise<MobileRoomCreateResult> => {
       calls.push(cmd)
       if (cmd.memberIds.includes('bot_orca')) {
-        return { ok: false, status: 400, code: 'ineligible_bot', message: 'Orcy is not eligible for collaboration rooms' }
+        // Orca bots are room-eligible now; 'bot_today' plays the ineligible role.
+        return { ok: true, roomId: 'room_created_orca', room: createdRoom }
+      }
+      if (cmd.memberIds.includes('bot_today')) {
+        return { ok: false, status: 400, code: 'ineligible_bot', message: 'Today is not eligible for collaboration rooms' }
       }
       if (cmd.memberIds.includes('bot_missing')) {
         return { ok: false, status: 404, code: 'unknown_bot', message: 'Bot "bot_missing" was not found on the desktop' }
@@ -996,7 +1000,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
       }
       expect(calls).toHaveLength(0)
 
-      const ineligible = await post({ memberIds: ['bot_orca', 'bot_1'] })
+      const ineligible = await post({ memberIds: ['bot_today', 'bot_1'] })
       expect(ineligible.status).toBe(400)
       expect(await ineligible.json()).toMatchObject({ ok: false, code: 'ineligible_bot' })
       expect((await post({ memberIds: ['bot_missing', 'bot_1'] })).status).toBe(404)
@@ -1208,7 +1212,7 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
 
       const legacy = await connect('')
       const patchOnly = await connect('snapshot-patch-v1')
-      const modern = await connect('snapshot-patch-v1,orca-platform-v1,room-create-v1,decisions-v1')
+      const modern = await connect('snapshot-patch-v1,orca-platform-v1,extended-platforms-v1,room-create-v1,decisions-v1')
 
       server.applySnapshotPatch({
         epoch: 'ep1',

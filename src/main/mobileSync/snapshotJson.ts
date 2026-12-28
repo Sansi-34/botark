@@ -1,6 +1,7 @@
 import type {
   MobileSyncedMessage,
   MobileSyncedRoom,
+  MobileSyncedRoomBranchOrigin,
   MobileSyncedRoomMember,
   MobileSyncedRoomMemory,
   MobileSyncedRoomMessage,
@@ -20,9 +21,32 @@ const SNAPSHOT_KEYS_BASE = [
   'messages',
   'approvals'
 ] as const
-const SNAPSHOT_KEYS_ROOMS = [...SNAPSHOT_KEYS_BASE, 'rooms'] as const
-const SNAPSHOT_KEYS_DECISIONS = [...SNAPSHOT_KEYS_BASE, 'decisions'] as const
-const SNAPSHOT_KEYS_ROOMS_DECISIONS = [...SNAPSHOT_KEYS_BASE, 'rooms', 'decisions'] as const
+const SNAPSHOT_OPTIONAL_KEYS = ['rooms', 'decisions', 'activeRuns'] as const
+
+/**
+ * True when `keys` is `SNAPSHOT_KEYS_BASE` followed by a strictly ordered subset of
+ * `SNAPSHOT_OPTIONAL_KEYS` (`rooms`, `decisions`, `activeRuns`). An optional key present with
+ * value `undefined` is allowed because both the fast path and `JSON.stringify` omit it.
+ */
+function matchesSnapshotKeys(keys: readonly string[]): boolean {
+  if (
+    keys.length < SNAPSHOT_KEYS_BASE.length ||
+    keys.length > SNAPSHOT_KEYS_BASE.length + SNAPSHOT_OPTIONAL_KEYS.length
+  ) {
+    return false
+  }
+  for (let i = 0; i < SNAPSHOT_KEYS_BASE.length; i++) {
+    if (keys[i] !== SNAPSHOT_KEYS_BASE[i]) return false
+  }
+  let cursor = 0
+  for (let i = SNAPSHOT_KEYS_BASE.length; i < keys.length; i++) {
+    const key = keys[i]
+    while (cursor < SNAPSHOT_OPTIONAL_KEYS.length && SNAPSHOT_OPTIONAL_KEYS[cursor] !== key) cursor++
+    if (cursor >= SNAPSHOT_OPTIONAL_KEYS.length) return false
+    cursor++
+  }
+  return true
+}
 
 const CANONICAL_ROOM_KEYS = [
   'id',
@@ -44,22 +68,15 @@ const CANONICAL_ROOM_KEYS = [
   'liveReply',
   'memory',
   'promptBudget',
+  'branchOrigin',
   'updatedAtMs'
 ] as const
-const OPTIONAL_ROOM_KEYS = new Set<string>(['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget'])
+const OPTIONAL_ROOM_KEYS = new Set<string>(['pinned', 'coordinatorId', 'speaker', 'turn', 'error', 'liveReply', 'memory', 'promptBudget', 'branchOrigin'])
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const proto = Object.getPrototypeOf(value)
   return proto === Object.prototype || proto === null
-}
-
-function matchesKeys(keys: string[], expected: readonly string[]): boolean {
-  if (keys.length !== expected.length) return false
-  for (let i = 0; i < expected.length; i++) {
-    if (keys[i] !== expected[i]) return false
-  }
-  return true
 }
 
 function hasCanonicalRoomKeys(keys: string[]): boolean {
@@ -127,6 +144,8 @@ export class MobileSnapshotJsonEncoder {
   private roomsJson = '[]'
   private decisionsRef: unknown
   private decisionsJson = '[]'
+  private activeRunsRef: unknown
+  private activeRunsJson = '[]'
   private readonly messageListJson = new WeakMap<MobileSyncedMessage[], string>()
   private readonly roomJson = new WeakMap<MobileSyncedRoom, string>()
   private readonly roomTaskCountsJson = new WeakMap<MobileSyncedRoomTaskCounts, string>()
@@ -135,6 +154,7 @@ export class MobileSnapshotJsonEncoder {
   private readonly roomMessagesJson = new WeakMap<MobileSyncedRoomMessage[], string>()
   private readonly roomLiveReplyJson = new WeakMap<MobileSyncedRoomMessage, string>()
   private readonly roomMemoryJson = new WeakMap<MobileSyncedRoomMemory, string>()
+  private readonly roomBranchOriginJson = new WeakMap<MobileSyncedRoomBranchOrigin, string>()
 
   private canFastPath(snapshot: MobileWorkspaceSnapshot): boolean {
     if (
@@ -149,16 +169,12 @@ export class MobileSnapshotJsonEncoder {
       !isPlainRecord(snapshot.messages) ||
       !isPlainRecord(snapshot.approvals) ||
       (snapshot.rooms !== undefined && !Array.isArray(snapshot.rooms)) ||
-      (snapshot.decisions !== undefined && !Array.isArray(snapshot.decisions))
+      (snapshot.decisions !== undefined && !Array.isArray(snapshot.decisions)) ||
+      (snapshot.activeRuns !== undefined && !Array.isArray(snapshot.activeRuns))
     ) {
       return false
     }
-    const hasRooms = snapshot.rooms !== undefined
-    const hasDecisions = snapshot.decisions !== undefined
-    const expectedKeys = hasRooms
-      ? hasDecisions ? SNAPSHOT_KEYS_ROOMS_DECISIONS : SNAPSHOT_KEYS_ROOMS
-      : hasDecisions ? SNAPSHOT_KEYS_DECISIONS : SNAPSHOT_KEYS_BASE
-    if (!matchesKeys(Object.keys(snapshot), expectedKeys)) return false
+    if (!matchesSnapshotKeys(Object.keys(snapshot))) return false
     for (const list of Object.values(snapshot.messages)) {
       if (!Array.isArray(list)) return false
     }
@@ -204,6 +220,9 @@ export class MobileSnapshotJsonEncoder {
         ? `,"memory":${isPlainRecord(room.memory) ? this.encodeWeak(this.roomMemoryJson, room.memory) : JSON.stringify(room.memory)}`
         : '') +
       (room.promptBudget !== undefined ? `,"promptBudget":${JSON.stringify(room.promptBudget)}` : '') +
+      (room.branchOrigin !== undefined
+        ? `,"branchOrigin":${isPlainRecord(room.branchOrigin) ? this.encodeWeak(this.roomBranchOriginJson, room.branchOrigin) : JSON.stringify(room.branchOrigin)}`
+        : '') +
       `,"updatedAtMs":${room.updatedAtMs}}`
     this.roomJson.set(room, json)
     return json
@@ -280,12 +299,21 @@ export class MobileSnapshotJsonEncoder {
       decisionsPart = `,"decisions":${this.decisionsJson}`
     }
 
+    let activeRunsPart = ''
+    if (snapshot.activeRuns !== undefined) {
+      if (this.activeRunsRef !== snapshot.activeRuns) {
+        this.activeRunsRef = snapshot.activeRuns
+        this.activeRunsJson = JSON.stringify(snapshot.activeRuns)
+      }
+      activeRunsPart = `,"activeRuns":${this.activeRunsJson}`
+    }
+
     const revisionPart = snapshotRevision !== undefined ? `,"snapshotRevision":${snapshotRevision}` : ''
     return (
       `{"type":"snapshot","snapshot":{"version":1,"updatedAtMs":${snapshot.updatedAtMs},` +
       `"hostName":${this.hostNameJson},"selectedBotId":${this.selectedBotIdJson},` +
       `"groups":${this.groupsJson},"bots":${this.botsJson},"accounts":${this.accountsJson},` +
-      `"messages":${this.messagesJson},"approvals":${this.approvalsJson}${roomsPart}${decisionsPart}}${revisionPart}${capabilitySuffix}}`
+      `"messages":${this.messagesJson},"approvals":${this.approvalsJson}${roomsPart}${decisionsPart}${activeRunsPart}}${revisionPart}${capabilitySuffix}}`
     )
   }
 }

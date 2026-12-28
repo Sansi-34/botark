@@ -89,8 +89,9 @@ interface ActiveRun {
 }
 
 const RPC_TIMEOUT_MS = 25_000
+const STREAM_CONNECT_TIMEOUT_MS = 45_000
 const UPLOAD_TIMEOUT_MS = 60_000
-const STREAM_IDLE_TIMEOUT_MS = 45_000
+const STREAM_IDLE_TIMEOUT_MS = 90_000
 const TURN_TIMEOUT_MS = 300_000
 const BOOTSTRAP_TTL_MS = 5 * 60_000
 
@@ -272,6 +273,38 @@ export function buildGeminiWebRpcHeaders(userAgent: string): Record<string, stri
   }
 }
 
+interface TimeoutHandle {
+  controller: AbortController
+  signal: AbortSignal
+  clear: () => void
+}
+
+function createTimeoutController(ms: number): TimeoutHandle {
+  const controller = new AbortController()
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+  }, ms)
+  timer.unref?.()
+  return {
+    controller,
+    signal: controller.signal,
+    clear: () => clearTimeout(timer)
+  }
+}
+
+function isTimeoutFailure(error: unknown, timeoutSignal?: AbortSignal): boolean {
+  if (timeoutSignal?.aborted) return true
+  return error instanceof Error && error.name === 'TimeoutError'
+}
+
+function isAbortFailure(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError'
+}
+
+function cancelledError(): GeminiWebRpcError {
+  return new GeminiWebRpcError(499, 'Gemini Web turn cancelled', 'ABORTED')
+}
+
 async function withDeadline<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   let onAbort!: () => void
   const aborted = new Promise<never>((_, reject) => {
@@ -377,11 +410,28 @@ export async function fetchGeminiWebBootstrap(
     signal?: AbortSignal
   }
 ): Promise<{ bootstrap: GeminiWebBootstrap; authUser: string }> {
-  opts?.signal?.throwIfAborted()
-  const prepared = await withDeadline(
-    prepareGeminiWebSession(accountId, opts?.authUser),
-    opts?.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(RPC_TIMEOUT_MS)]) : AbortSignal.timeout(RPC_TIMEOUT_MS)
-  )
+  if (opts?.signal?.aborted) throw cancelledError()
+  const prepareDeadline = createTimeoutController(RPC_TIMEOUT_MS)
+  let prepared: PreparedGeminiWebSession | null
+  try {
+    const prepareSignal = opts?.signal
+      ? AbortSignal.any([opts.signal, prepareDeadline.signal])
+      : prepareDeadline.signal
+    prepared = await withDeadline(prepareGeminiWebSession(accountId, opts?.authUser), prepareSignal)
+  } catch (error) {
+    if (opts?.signal?.aborted) throw cancelledError()
+    if (error instanceof GeminiWebRpcError) throw error
+    const timedOut = isTimeoutFailure(error, prepareDeadline.signal)
+    const rawMsg = error instanceof Error ? error.message : String(error)
+    const msg = timedOut
+      ? 'Gemini Web session initialization timed out'
+      : isAbortFailure(error)
+        ? 'Gemini Web session initialization was aborted'
+        : `Gemini Web session initialization failed: ${rawMsg}`
+    throw new GeminiWebRpcError(504, msg, timedOut ? 'SESSION_INIT_TIMEOUT' : 'NETWORK')
+  } finally {
+    prepareDeadline.clear()
+  }
   if (!prepared) {
     throw new GeminiWebRpcError(401, 'Not signed in to Gemini Web (missing SAPISID cookies)', 'CREDENTIALS_MISSING')
   }
@@ -392,8 +442,8 @@ export async function fetchGeminiWebBootstrap(
     return { bootstrap: cached.bootstrap, authUser: prepared.authUser }
   }
 
-  const deadline = AbortSignal.timeout(RPC_TIMEOUT_MS)
-  const signal = opts?.signal ? AbortSignal.any([opts.signal, deadline]) : deadline
+  const deadline = createTimeoutController(RPC_TIMEOUT_MS)
+  const signal = opts?.signal ? AbortSignal.any([opts.signal, deadline.signal]) : deadline.signal
   const startUrl = geminiWebAppUrl(opts?.conversationId, prepared.authUser, opts?.gemId)
   let lastRedirectKind: GeminiWebRedirectKind | undefined
   let lastRedirectHops = 0
@@ -437,7 +487,7 @@ export async function fetchGeminiWebBootstrap(
     }
     throw new GeminiWebRpcError(401, 'Gemini Web session expired or not signed in', 'SESSION_EXPIRED', lastRedirectKind)
   } catch (error) {
-    if (opts?.signal?.aborted) throw error
+    if (opts?.signal?.aborted) throw cancelledError()
     if (error instanceof GeminiWebRpcError) {
       if (error.code === 'CAPTCHA_BLOCKED' || error.code === 'COOKIE_MISMATCH' || error.code === 'AUTH_USER_NOT_FOUND') {
         lastRedirectKind = error.redirectKind ?? lastRedirectKind
@@ -445,12 +495,18 @@ export async function fetchGeminiWebBootstrap(
       void logBootstrapFailureDiagnostic(accountId, error, prepared.authUser, lastRedirectKind, lastRedirectHops, sawCookieRotation)
       throw error
     }
-    const msg = error instanceof Error && error.name === 'TimeoutError'
-      ? 'Gemini Web bootstrap timed out'
-      : error instanceof Error ? error.message : String(error)
-    const wrapped = new GeminiWebRpcError(504, msg, 'NETWORK')
+    const timedOut = isTimeoutFailure(error, deadline.signal)
+    const rawMsg = error instanceof Error ? error.message : String(error)
+    const msg = timedOut
+      ? 'Gemini Web session initialization timed out'
+      : isAbortFailure(error)
+        ? 'Gemini Web session initialization was aborted'
+        : `Gemini Web session initialization failed: ${rawMsg}`
+    const wrapped = new GeminiWebRpcError(504, msg, timedOut ? 'SESSION_INIT_TIMEOUT' : 'NETWORK')
     void logBootstrapFailureDiagnostic(accountId, wrapped, prepared.authUser, lastRedirectKind, lastRedirectHops, sawCookieRotation)
     throw wrapped
+  } finally {
+    deadline.clear()
   }
 }
 
@@ -475,7 +531,7 @@ async function logBootstrapFailureDiagnostic(
           : error.code === 'SESSION_EXPIRED' ? 'session-expired'
             : error.status === 401 ? 'unauthorized'
               : error.status === 403 ? 'forbidden'
-                : error.code === 'NETWORK' ? 'network' : 'error'
+                : error.code === 'NETWORK' || error.code === 'SESSION_INIT_TIMEOUT' ? 'network' : 'error'
     logGeminiWebAuthDiagnostic({
       stage: 'bootstrap',
       outcome,
@@ -507,7 +563,7 @@ async function callGeminiWebRpc(
     retryOnAuth?: boolean
   }
 ): Promise<unknown> {
-  opts.signal?.throwIfAborted()
+  if (opts.signal?.aborted) throw cancelledError()
   const { bootstrap, authUser } = await fetchGeminiWebBootstrap(accountId, {
     gemId: opts.gemId,
     signal: opts.signal
@@ -522,9 +578,10 @@ async function callGeminiWebRpc(
     sourcePath: opts.sourcePath,
     requestId: (reqIdCounter += 1000)
   })
-  const deadline = AbortSignal.timeout(RPC_TIMEOUT_MS)
-  const signal = opts.signal ? AbortSignal.any([opts.signal, deadline]) : deadline
+  const deadline = createTimeoutController(RPC_TIMEOUT_MS)
+  const signal = opts.signal ? AbortSignal.any([opts.signal, deadline.signal]) : deadline.signal
   let res: Response
+  let text: string
   try {
     res = await prepared.ses.fetch(url, {
       method: 'POST',
@@ -534,16 +591,22 @@ async function callGeminiWebRpc(
       body: buildBatchexecuteBody([{ rpcId: opts.rpcId, payload: opts.payload }], bootstrap.atToken),
       signal
     })
+    observeServerClock(res.headers)
+    text = await res.text()
+    signal.throwIfAborted()
   } catch (error) {
-    if (opts.signal?.aborted) throw error
-    const msg = error instanceof Error && error.name === 'TimeoutError'
-      ? `Gemini Web ${opts.rpcId} timed out`
-      : error instanceof Error ? error.message : String(error)
-    throw new GeminiWebRpcError(504, msg, 'NETWORK')
+    if (opts.signal?.aborted) throw cancelledError()
+    const timedOut = isTimeoutFailure(error, deadline.signal)
+    const detail = error instanceof Error ? error.message : String(error)
+    const msg = timedOut
+      ? `Gemini Web ${opts.rpcId} request timed out`
+      : isAbortFailure(error)
+        ? `Gemini Web ${opts.rpcId} request was aborted`
+        : detail
+    throw new GeminiWebRpcError(504, msg, timedOut ? 'TIMEOUT' : 'NETWORK')
+  } finally {
+    deadline.clear()
   }
-  observeServerClock(res.headers)
-  const text = await res.text()
-  signal.throwIfAborted()
   if (!res.ok) {
     if ((res.status === 401 || res.status === 403) && opts.retryOnAuth !== false) {
       invalidateGeminiWebBootstrap(accountId)
@@ -736,22 +799,31 @@ export function normalizeGeminiWebConversationId(conversationId: string): string
 
 export async function fetchGeminiWebConversation(
   accountId: string,
-  conversationId: string
+  conversationId: string,
+  opts?: { signal?: AbortSignal }
 ): Promise<GeminiWebConversationTranscript> {
   const normalizedId = normalizeGeminiWebConversationId(conversationId)
-  const { bootstrap } = await fetchGeminiWebBootstrap(accountId, { conversationId: normalizedId, forceRefresh: true })
+  const { bootstrap } = await fetchGeminiWebBootstrap(accountId, {
+    conversationId: normalizedId,
+    forceRefresh: true,
+    signal: opts?.signal
+  })
   let transcript = parseGeminiWebConversation(bootstrap.initData, normalizedId)
   if (transcript.messages.length === 0) {
     try {
       const raw = await callGeminiWebRpc(accountId, {
         rpcId: GEMINI_WEB_RPC_IDS.GET_CONVERSATION,
         payload: buildGetConversationPayload(normalizedId),
-        sourcePath: `${'/app'}/${normalizedId.replace(/^c_/, '')}`
+        sourcePath: `${'/app'}/${normalizedId.replace(/^c_/, '')}`,
+        signal: opts?.signal
       })
       const fromRpc = parseGeminiWebConversation(raw, normalizedId)
       if (fromRpc.messages.length > 0) transcript = fromRpc
     } catch (error) {
-      if (error instanceof GeminiWebRpcError && (error.status === 401 || error.status === 403)) throw error
+      if (opts?.signal?.aborted) throw cancelledError()
+      if (error instanceof GeminiWebRpcError && (error.status === 401 || error.status === 403 || error.status === 499)) {
+        throw error
+      }
     }
   }
   if (transcript.lastTurn?.responseId) {
@@ -811,93 +883,103 @@ export async function fetchGeminiWebMedia(
 
   let currentUrl = rawUrl.trim()
   let res: Response | undefined
-  const deadline = AbortSignal.timeout(RPC_TIMEOUT_MS)
+  const deadline = createTimeoutController(RPC_TIMEOUT_MS)
   try {
-    for (let hop = 0; hop <= MAX_MEDIA_REDIRECTS; hop++) {
-      res = await ses.fetch(currentUrl, {
-        method: 'GET',
-        credentials: 'include',
-        redirect: 'manual',
-        headers,
-        signal: deadline
-      })
-      observeServerClock(res.headers)
-      if (res.status >= 300 && res.status < 400) {
-        const location = res.headers.get('location')
-        void res.body?.cancel().catch(() => undefined)
-        if (!location || hop === MAX_MEDIA_REDIRECTS) {
-          throw new GeminiWebRpcError(502, 'Too many Gemini Web media redirects')
-        }
-        let nextUrl: string
-        try {
-          nextUrl = new URL(location, currentUrl).href
-        } catch {
-          throw new GeminiWebRpcError(400, 'Invalid Gemini Web media redirect')
-        }
-        if (!isAllowedGeminiWebMediaUrl(nextUrl)) {
-          throw new GeminiWebRpcError(400, 'Gemini Web media redirected to a disallowed host')
-        }
-        currentUrl = nextUrl
-        continue
-      }
-      break
-    }
-  } catch (error) {
-    if (error instanceof GeminiWebRpcError) throw error
-    const msg = error instanceof Error && error.name === 'TimeoutError'
-      ? 'Gemini Web media download timed out'
-      : error instanceof Error ? error.message : String(error)
-    throw new GeminiWebRpcError(504, msg, 'NETWORK')
-  }
-
-  if (!res) throw new GeminiWebRpcError(502, 'Gemini Web media download failed')
-  if (!res.ok) {
-    void res.body?.cancel().catch(() => undefined)
-    throw new GeminiWebRpcError(res.status, `Gemini Web media HTTP ${res.status}`)
-  }
-  const declaredLength = Number(res.headers.get('content-length') || 0)
-  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-    void res.body?.cancel().catch(() => undefined)
-    throw new GeminiWebRpcError(413, 'Gemini Web media exceeds size limit')
-  }
-  if (!res.body) throw new GeminiWebRpcError(502, 'Gemini Web media returned an empty body')
-
-  const reader = res.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    for (;;) {
-      const { value, done } = await withDeadline(reader.read(), deadline)
-      if (done) break
-      if (!value) continue
-      total += value.byteLength
-      if (total > maxBytes) {
-        throw new GeminiWebRpcError(413, 'Gemini Web media exceeds size limit')
-      }
-      chunks.push(value)
-    }
-  } finally {
     try {
-      void reader.cancel().catch(() => undefined)
-    } finally {
-      reader.releaseLock()
+      for (let hop = 0; hop <= MAX_MEDIA_REDIRECTS; hop++) {
+        res = await ses.fetch(currentUrl, {
+          method: 'GET',
+          credentials: 'include',
+          redirect: 'manual',
+          headers,
+          signal: deadline.signal
+        })
+        observeServerClock(res.headers)
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers.get('location')
+          void res.body?.cancel().catch(() => undefined)
+          if (!location || hop === MAX_MEDIA_REDIRECTS) {
+            throw new GeminiWebRpcError(502, 'Too many Gemini Web media redirects')
+          }
+          let nextUrl: string
+          try {
+            nextUrl = new URL(location, currentUrl).href
+          } catch {
+            throw new GeminiWebRpcError(400, 'Invalid Gemini Web media redirect')
+          }
+          if (!isAllowedGeminiWebMediaUrl(nextUrl)) {
+            throw new GeminiWebRpcError(400, 'Gemini Web media redirected to a disallowed host')
+          }
+          currentUrl = nextUrl
+          continue
+        }
+        break
+      }
+    } catch (error) {
+      if (error instanceof GeminiWebRpcError) throw error
+      const msg = isTimeoutFailure(error, deadline.signal)
+        ? 'Gemini Web media download timed out'
+        : error instanceof Error ? error.message : String(error)
+      throw new GeminiWebRpcError(504, msg, 'NETWORK')
     }
-  }
 
-  const bytes = Buffer.concat(chunks, total)
-  const lastSegment = new URL(currentUrl).pathname.split('/').pop() || ''
-  let decodedSegment = lastSegment
-  try {
-    decodedSegment = decodeURIComponent(lastSegment)
-  } catch {
-    /* keep raw segment when percent-encoding is malformed */
+    if (!res) throw new GeminiWebRpcError(502, 'Gemini Web media download failed')
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined)
+      throw new GeminiWebRpcError(res.status, `Gemini Web media HTTP ${res.status}`)
+    }
+    const declaredLength = Number(res.headers.get('content-length') || 0)
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      void res.body?.cancel().catch(() => undefined)
+      throw new GeminiWebRpcError(413, 'Gemini Web media exceeds size limit')
+    }
+    if (!res.body) throw new GeminiWebRpcError(502, 'Gemini Web media returned an empty body')
+
+    const reader = res.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      for (;;) {
+        const { value, done } = await withDeadline(reader.read(), deadline.signal)
+        if (done) break
+        if (!value) continue
+        total += value.byteLength
+        if (total > maxBytes) {
+          throw new GeminiWebRpcError(413, 'Gemini Web media exceeds size limit')
+        }
+        chunks.push(value)
+      }
+    } catch (error) {
+      if (error instanceof GeminiWebRpcError) throw error
+      const msg = isTimeoutFailure(error, deadline.signal)
+        ? 'Gemini Web media download timed out'
+        : error instanceof Error ? error.message : String(error)
+      throw new GeminiWebRpcError(504, msg, 'NETWORK')
+    } finally {
+      try {
+        void reader.cancel().catch(() => undefined)
+      } finally {
+        reader.releaseLock()
+      }
+    }
+
+    const bytes = Buffer.concat(chunks, total)
+    const lastSegment = new URL(currentUrl).pathname.split('/').pop() || ''
+    let decodedSegment = lastSegment
+    try {
+      decodedSegment = decodeURIComponent(lastSegment)
+    } catch {
+      /* keep raw segment when percent-encoding is malformed */
+    }
+    const rawSegment = decodedSegment.replace(/[\\/]/g, '').slice(0, 120)
+    const filename = (name?.trim().replace(/[\\/]/g, '').slice(0, 120)) || rawSegment || 'gemini-media'
+    const headerMime = res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+    const safeHeaderMime = headerMime && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(headerMime) ? headerMime : undefined
+    const mimeType = inferMediaMime({ headerMime: safeHeaderMime, nameOrPath: filename, bytes })
+    return { dataBase64: bytes.toString('base64'), mimeType, filename }
+  } finally {
+    deadline.clear()
   }
-  const rawSegment = decodedSegment.replace(/[\\/]/g, '').slice(0, 120)
-  const filename = (name?.trim().replace(/[\\/]/g, '').slice(0, 120)) || rawSegment || 'gemini-media'
-  const headerMime = res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
-  const safeHeaderMime = headerMime && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(headerMime) ? headerMime : undefined
-  const mimeType = inferMediaMime({ headerMime: safeHeaderMime, nameOrPath: filename, bytes })
-  return { dataBase64: bytes.toString('base64'), mimeType, filename }
 }
 
 function throwIfGeminiWebUploadAborted(signal: AbortSignal): void {
@@ -939,7 +1021,7 @@ async function uploadOneGeminiWebImage(
     throwIfGeminiWebUploadAborted(signal)
     const cookies = await getPartitionCookies(accountId)
     const authorization = geminiWebUploadAuthorization(cookies)
-    const deadline = AbortSignal.timeout(UPLOAD_TIMEOUT_MS)
+    const deadline = createTimeoutController(UPLOAD_TIMEOUT_MS)
     try {
       return await prepared.ses.fetch(url, {
         method: 'POST',
@@ -953,15 +1035,17 @@ async function uploadOneGeminiWebImage(
           contentLength: bytes.byteLength
         }),
         ...(body ? { body } : {}),
-        signal: AbortSignal.any([signal, deadline])
+        signal: AbortSignal.any([signal, deadline.signal])
       })
     } catch (error) {
       throwIfGeminiWebUploadAborted(signal)
-      if (error instanceof Error && error.name === 'TimeoutError') {
+      if (isTimeoutFailure(error, deadline.signal)) {
         throw new GeminiWebRpcError(504, 'Gemini 网页版图片上传超时，请检查网络或账号代理后重试', 'NETWORK')
       }
       const msg = error instanceof Error ? error.message : String(error)
       throw new GeminiWebRpcError(504, `Gemini 网页版图片上传失败：${msg}`, 'NETWORK')
+    } finally {
+      deadline.clear()
     }
   }
 
@@ -991,15 +1075,18 @@ async function uploadOneGeminiWebImage(
     throw mapGeminiWebUploadHttpError(finalRes.status)
   }
   let rawBody: string
+  const readDeadline = createTimeoutController(RPC_TIMEOUT_MS)
   try {
-    rawBody = await withDeadline(finalRes.text(), AbortSignal.any([signal, AbortSignal.timeout(RPC_TIMEOUT_MS)]))
+    rawBody = await withDeadline(finalRes.text(), AbortSignal.any([signal, readDeadline.signal]))
   } catch (error) {
     throwIfGeminiWebUploadAborted(signal)
-    if (error instanceof Error && error.name === 'TimeoutError') {
+    if (isTimeoutFailure(error, readDeadline.signal)) {
       throw new GeminiWebRpcError(504, 'Gemini 网页版图片上传超时，请检查网络或账号代理后重试', 'NETWORK')
     }
     const msg = error instanceof Error ? error.message : String(error)
     throw new GeminiWebRpcError(504, `Gemini 网页版图片上传失败：${msg}`, 'NETWORK')
+  } finally {
+    readDeadline.clear()
   }
   throwIfGeminiWebUploadAborted(signal)
   const fileId = parseGeminiWebUploadResponse(rawBody, finalRes.headers.get('x-goog-upload-status'))
@@ -1111,8 +1198,8 @@ export async function sendAndStreamGeminiWebMessage(
   try {
     let cursor: GeminiWebTurnCursor | undefined = sessionId ? sessionCursors.get(cursorKey(accountId, sessionId)) : undefined
     if (sessionId && !cursor) {
-      const history = await fetchGeminiWebConversation(accountId, sessionId)
-      controller.signal.throwIfAborted()
+      const history = await fetchGeminiWebConversation(accountId, sessionId, { signal: controller.signal })
+      if (controller.signal.aborted) throw cancelledError()
       cursor = history.lastTurn
     }
 
@@ -1120,8 +1207,9 @@ export async function sendAndStreamGeminiWebMessage(
       gemId,
       signal: controller.signal
     })
-    controller.signal.throwIfAborted()
+    if (controller.signal.aborted) throw cancelledError()
     const prepared = await prepareGeminiWebSession(accountId, authUser)
+    if (controller.signal.aborted) throw cancelledError()
     if (!prepared) throw new GeminiWebRpcError(401, 'Not signed in to Gemini Web', 'CREDENTIALS_MISSING')
 
     const uploadedAttachments = preflight.items.length > 0
@@ -1163,7 +1251,8 @@ export async function sendAndStreamGeminiWebMessage(
       busy: true
     })
 
-    const connectDeadline = AbortSignal.timeout(RPC_TIMEOUT_MS)
+    const connectTimeout = createTimeoutController(STREAM_CONNECT_TIMEOUT_MS)
+    const streamTransport = new AbortController()
     let response: Response
     try {
       response = await prepared.ses.fetch(url, {
@@ -1176,23 +1265,35 @@ export async function sendAndStreamGeminiWebMessage(
           Accept: 'text/plain, */*'
         },
         body: buildStreamGenerateBody(payload, bootstrap.atToken),
-        signal: AbortSignal.any([controller.signal, connectDeadline])
+        signal: AbortSignal.any([controller.signal, connectTimeout.signal, streamTransport.signal])
       })
     } catch (error) {
-      if (controller.signal.aborted) throw new GeminiWebRpcError(499, 'Gemini Web turn cancelled')
-      const msg = error instanceof Error && error.name === 'TimeoutError'
-        ? 'Gemini Web StreamGenerate timed out'
-        : error instanceof Error ? error.message : String(error)
+      if (controller.signal.aborted) throw cancelledError()
+      if (isTimeoutFailure(error, connectTimeout.signal)) {
+        throw new GeminiWebRpcError(504, 'Gemini Web StreamGenerate request timed out', 'TIMEOUT')
+      }
+      const detail = error instanceof Error ? error.message : String(error)
+      const msg = isAbortFailure(error)
+        ? 'Gemini Web StreamGenerate request was aborted before receiving a response'
+        : detail
       throw new GeminiWebRpcError(504, msg, 'NETWORK')
+    } finally {
+      // Response headers have arrived (or the connect attempt failed): clear the connect
+      // deadline so it can never abort the active response.body stream later (#341).
+      connectTimeout.clear()
     }
     observeServerClock(response.headers)
     if (!response.ok) {
       void response.body?.cancel().catch(() => undefined)
+      streamTransport.abort()
       if (response.status === 401 || response.status === 403) invalidateGeminiWebBootstrap(accountId)
       if (response.status === 429) throw new GeminiWebRpcError(429, 'Gemini Web rate limit reached (HTTP 429)', 'RATE_LIMITED')
       throw new GeminiWebRpcError(response.status, `Gemini Web StreamGenerate HTTP ${response.status}`)
     }
-    if (!response.body) throw new GeminiWebRpcError(502, 'Gemini Web stream has no response body')
+    if (!response.body) {
+      streamTransport.abort()
+      throw new GeminiWebRpcError(502, 'Gemini Web stream has no response body')
+    }
 
     void consumeGeminiWebStream({
       accountId,
@@ -1203,13 +1304,16 @@ export async function sendAndStreamGeminiWebMessage(
       body: response.body,
       run,
       signal: controller.signal,
+      transport: streamTransport,
       onEvent
     }).catch((error: unknown) => {
       if (!ownsRun()) return
       const status = error instanceof GeminiWebRpcError ? error.status
-        : error instanceof Error && error.name === 'TimeoutError' ? 504 : 502
-      const message = status === 504 ? 'Gemini Web timed out while streaming its response'
-        : error instanceof Error ? error.message : String(error)
+        : isTimeoutFailure(error) ? 504 : 502
+      const message = error instanceof GeminiWebRpcError ? error.message
+        : status === 504 ? 'Gemini Web timed out while streaming its response'
+          : isAbortFailure(error) ? 'Gemini Web response stream was aborted unexpectedly'
+            : error instanceof Error ? error.message : String(error)
       onEvent({
         type: 'stream', accountId, conversationId, sessionId: run.sessionId, messageId,
         text: '', done: true, error: { status, message }
@@ -1222,6 +1326,9 @@ export async function sendAndStreamGeminiWebMessage(
   } catch (error) {
     onEvent({ type: 'activity', accountId, messageId, activityCode: 'idle', activityText: null, busy: false })
     if (activeRuns.get(accountId) === run) activeRuns.delete(accountId)
+    if (controller.signal.aborted && !(error instanceof GeminiWebRpcError && error.status === 499)) {
+      throw cancelledError()
+    }
     throw error
   }
 }
@@ -1235,17 +1342,44 @@ async function consumeGeminiWebStream(opts: {
   body: ReadableStream<Uint8Array>
   run: ActiveRun
   signal: AbortSignal
+  transport: AbortController
   onEvent: (event: GeminiWebTurnEvent) => void
 }): Promise<void> {
-  const { accountId, conversationId, messageId, body, run, signal, onEvent } = opts
+  const { accountId, conversationId, messageId, body, run, signal, transport, onEvent } = opts
   const accumulator = new GeminiWebStreamAccumulator()
   const parser = new GeminiWebBatchexecuteParser()
-  const transport = new AbortController()
-  const streamSignal = AbortSignal.any([signal, transport.signal])
-  const withIdle = <T>(op: Promise<T>) =>
-    withDeadline(op, AbortSignal.any([streamSignal, AbortSignal.timeout(STREAM_IDLE_TIMEOUT_MS)]))
-  const overallDeadline = AbortSignal.timeout(TURN_TIMEOUT_MS)
-  const overallSignal = AbortSignal.any([streamSignal, overallDeadline])
+  const idleController = new AbortController()
+  const overallTimeout = createTimeoutController(TURN_TIMEOUT_MS)
+  let idleTimedOut = false
+  let overallTimedOut = false
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+
+  const clearIdle = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
+  }
+  const resetIdle = () => {
+    clearIdle()
+    idleTimer = setTimeout(() => {
+      if (signal.aborted || overallTimedOut) return
+      idleTimedOut = true
+      const reason = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      idleController.abort(reason)
+      transport.abort(reason)
+    }, STREAM_IDLE_TIMEOUT_MS)
+    idleTimer.unref?.()
+  }
+  const onOverallTimeout = () => {
+    if (signal.aborted) return
+    overallTimedOut = true
+    transport.abort(overallTimeout.signal.reason)
+  }
+  overallTimeout.signal.addEventListener('abort', onOverallTimeout, { once: true })
+
+  const readSignal = AbortSignal.any([signal, transport.signal, idleController.signal, overallTimeout.signal])
+  const overallSignal = AbortSignal.any([signal, overallTimeout.signal])
 
   let accepted = false
   let lastText = ''
@@ -1276,7 +1410,7 @@ async function consumeGeminiWebStream(opts: {
     if (!replyId) {
       replyId = snap.candidateId.startsWith('rc_') ? `geminiweb_${snap.candidateId}` : `geminiweb_reply_${messageId}`
     }
-    const metaSig = JSON.stringify([snap.thought, snap.tools, snap.media])
+    const metaSig = JSON.stringify([snap.thought, snap.tools, snap.media, snap.richWidgets])
     if (!done && snap.text === lastText && metaSig === lastMetaSig) return
     if (snap.text.length > lastText.length || done) lastText = snap.text
     lastMetaSig = metaSig
@@ -1315,6 +1449,7 @@ async function consumeGeminiWebStream(opts: {
 
   const handleChunk = (chunk: string) => {
     for (const event of parser.push(chunk)) {
+      if (signal.aborted) throw cancelledError()
       overallSignal.throwIfAborted()
       if (event.kind === 'error') {
         throw toStreamRpcError(event)
@@ -1328,10 +1463,15 @@ async function consumeGeminiWebStream(opts: {
   try {
     reader = body.getReader()
     const decoder = new TextDecoder()
+    resetIdle()
     for (;;) {
-      const { value, done } = await withIdle(reader.read())
-      overallSignal.throwIfAborted()
+      const { value, done } = await withDeadline(reader.read(), readSignal)
+      if (signal.aborted) throw cancelledError()
+      if (overallTimedOut) {
+        throw new GeminiWebRpcError(504, 'Gemini Web turn timed out while streaming its response', 'TIMEOUT')
+      }
       if (done) {
+        clearIdle()
         const tail = decoder.decode()
         if (tail) handleChunk(tail)
         for (const event of parser.finish()) {
@@ -1340,10 +1480,13 @@ async function consumeGeminiWebStream(opts: {
         }
         break
       }
+      resetIdle()
       if (value) handleChunk(decoder.decode(value, { stream: true }))
     }
     const finalSnap = accumulator.snapshot(true)
-    const hasFinalContent = Boolean(finalSnap && (finalSnap.text || finalSnap.media.length > 0 || finalSnap.tools.length > 0))
+    const hasFinalContent = Boolean(
+      finalSnap && (finalSnap.text || finalSnap.media.length > 0 || finalSnap.tools.length > 0 || finalSnap.richWidgets.length > 0)
+    )
     if (!hasFinalContent) {
       recoveryAttempted = true
       const recovered = await recoverGeminiWebReplyFromHistory(accountId, conversationId, messageId, run.sessionId, opts.promptText, replyId, overallSignal)
@@ -1352,7 +1495,7 @@ async function consumeGeminiWebStream(opts: {
         onEvent(recovered)
         return
       }
-      if (!finalSnap || (!finalSnap.conversationId && !finalSnap.text && !finalSnap.media.length && !finalSnap.tools.length)) {
+      if (!finalSnap || (!finalSnap.conversationId && !finalSnap.text && !finalSnap.media.length && !finalSnap.tools.length && !finalSnap.richWidgets.length)) {
         const emptyError = new GeminiWebRpcError(502, 'Gemini Web returned no StreamGenerate payload')
         if (!accepted) throw emptyError
         onEvent({
@@ -1365,7 +1508,8 @@ async function consumeGeminiWebStream(opts: {
     markAccepted(run.sessionId || '')
     publish(true)
   } catch (error) {
-    if (signal.aborted) throw error
+    clearIdle()
+    if (signal.aborted) throw cancelledError()
     if (error instanceof GeminiWebRpcError && (error.status === 401 || error.status === 403 || error.status === 429)) {
       throw error
     }
@@ -1377,9 +1521,21 @@ async function consumeGeminiWebStream(opts: {
         return
       }
     }
+    if (error instanceof GeminiWebRpcError) throw error
+    if (overallTimedOut) {
+      throw new GeminiWebRpcError(504, 'Gemini Web turn timed out while streaming its response', 'TIMEOUT')
+    }
+    if (idleTimedOut || isTimeoutFailure(error, idleController.signal) || isTimeoutFailure(error, overallTimeout.signal)) {
+      throw new GeminiWebRpcError(504, 'Gemini Web timed out waiting for a response', 'TIMEOUT')
+    }
+    if (isAbortFailure(error)) {
+      throw new GeminiWebRpcError(502, 'Gemini Web response stream was aborted unexpectedly', 'STREAM_ABORTED')
+    }
     throw error
   } finally {
-    transport.abort()
+    clearIdle()
+    overallTimeout.signal.removeEventListener('abort', onOverallTimeout)
+    overallTimeout.clear()
     if (reader) {
       try {
         void reader.cancel().catch(() => undefined)
@@ -1389,6 +1545,7 @@ async function consumeGeminiWebStream(opts: {
     } else if (!body.locked) {
       void body.cancel().catch(() => undefined)
     }
+    transport.abort()
   }
 }
 
@@ -1409,7 +1566,7 @@ async function recoverGeminiWebReplyFromHistory(
   for (let attempt = 0; attempt < 3; attempt++) {
     signal.throwIfAborted()
     if (attempt > 0) await sleep(1200 * attempt, undefined, { signal })
-    const transcript = await fetchGeminiWebConversation(accountId, sessionId)
+    const transcript = await fetchGeminiWebConversation(accountId, sessionId, { signal })
     signal.throwIfAborted()
     const normalizedPrompt = promptText.trim()
     const promptIdx = transcript.messages.findLastIndex((m) =>
@@ -1417,7 +1574,9 @@ async function recoverGeminiWebReplyFromHistory(
       (normalizedPrompt ? m.text.trim() === normalizedPrompt : !m.text.trim() && Boolean(m.media?.length))
     )
     if (promptIdx < 0) continue
-    const reply = transcript.messages.slice(promptIdx + 1).find((m) => m.role === 'assistant' && (m.text || m.media?.length))
+    const reply = transcript.messages.slice(promptIdx + 1).find((m) =>
+      m.role === 'assistant' && (m.text || m.media?.length || m.richWidgets?.length)
+    )
     if (!reply) continue
     return {
       type: 'stream',

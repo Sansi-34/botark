@@ -10,6 +10,11 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
     case cue = "cue"
     case orca = "orca"
     case dsBot = "ds-bot"
+    case qwen = "qwen"
+    case doubao = "doubao"
+    case today = "today"
+    case gemini = "gemini"
+    case geminiWeb = "gemini-web"
 
     public var id: String { rawValue }
 
@@ -24,6 +29,11 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .cue: return "Cue (Manus)"
         case .orca: return "Orca"
         case .dsBot: return "DS Bot"
+        case .qwen: return "Qwen"
+        case .doubao: return "Doubao"
+        case .today: return "Today"
+        case .gemini: return "Gemini"
+        case .geminiWeb: return "Gemini Web"
         }
     }
 
@@ -38,6 +48,11 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .cue: return "Cue"
         case .orca: return "Orca"
         case .dsBot: return "DSH"
+        case .qwen: return "Qwen"
+        case .doubao: return "Doubao"
+        case .today: return "Today"
+        case .gemini: return "Gemini"
+        case .geminiWeb: return "Gemini Web"
         }
     }
 
@@ -52,15 +67,25 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .cue: return "PlatformCue"
         case .orca: return "PlatformOrca"
         case .dsBot: return "PlatformDsBot"
+        case .qwen: return "PlatformQwen"
+        case .doubao: return "PlatformDoubao"
+        case .today: return "PlatformToday"
+        case .gemini: return "PlatformGemini"
+        case .geminiWeb: return "PlatformGeminiWeb"
         }
     }
 
     public var supportsQuickNewSession: Bool {
-        self == .metaMuse || self == .grok || self == .hermes || self == .antigravity
+        switch self {
+        case .metaMuse, .grok, .hermes, .antigravity, .qwen, .doubao, .gemini, .geminiWeb:
+            return true
+        case .dot, .hark, .cue, .orca, .dsBot, .today:
+            return false
+        }
     }
 
     public var supportsCollabRooms: Bool {
-        self != .orca
+        self != .today
     }
 
     public var defaultHomeUrl: String {
@@ -72,6 +97,10 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hark: return "https://app.hark.com"
         case .cue: return "https://cue.im"
         case .orca: return "https://orca.dev/docs/bots"
+        case .qwen: return "https://dashscope.console.aliyun.com"
+        case .doubao: return "https://ark.volcengine.com"
+        case .today: return "https://today.ai"
+        case .gemini, .geminiWeb: return "https://gemini.google.com/app"
         case .dsBot, .hermes: return ""
         }
     }
@@ -87,6 +116,11 @@ public enum PlatformId: String, Codable, CaseIterable, Identifiable, Sendable {
         case .hermes: return String(localized: "Open-Source SSE Gateway")
         case .orca: return "Orca Desktop Agent"
         case .dsBot: return "DeepSeek Harness"
+        case .qwen: return "Alibaba DashScope"
+        case .doubao: return "Volcengine Ark"
+        case .today: return "Today Personal Assistant"
+        case .gemini: return "Google Gemini API"
+        case .geminiWeb: return "Google Gemini Web"
         }
     }
 
@@ -141,7 +175,7 @@ public struct SyncedGroup: Codable, Identifiable, Equatable, Sendable {
         // Older snapshots stored the default in the language active at creation.
         // User-named groups, including names received from a desktop, are data.
         guard id == Self.standaloneDefault.id,
-              name == Self.standaloneDefault.name || name == "个人智能体" || name == "개인 에이전트" else { return name }
+              name == Self.standaloneDefault.name || name == "个人智能体" || name == "개인 에이전트" || name == "パーソナルエージェント" else { return name }
         return bundle.localizedString(forKey: Self.standaloneDefault.name, value: nil, table: nil)
     }
 }
@@ -404,9 +438,12 @@ public struct SyncedDecisionOption: Codable, Identifiable, Equatable, Sendable {
     public var displayLabel: String {
         let kind = decision ?? id
         switch kind {
-        case "allow_once", "approve":
+        case "allow_once":
             if label != "Allow once" { return label }
             return String(localized: "Allow once")
+        case "approve":
+            if label != "Approve" { return label }
+            return String(localized: "Approve")
         case "allow_session":
             if label != "Allow for this task" { return label }
             return String(localized: "Allow for this task")
@@ -431,9 +468,12 @@ public struct SyncedDecisionOption: Codable, Identifiable, Equatable, Sendable {
             }
             if label != "Always allow" { return label }
             return String(localized: "Always allow")
-        case "deny", "reject":
+        case "deny":
             if label != "Deny" { return label }
             return String(localized: "Deny")
+        case "reject":
+            if label != "Reject" { return label }
+            return String(localized: "Reject")
         case "deny_always":
             if label != "Always deny" { return label }
             return String(localized: "Always deny")
@@ -489,6 +529,59 @@ public struct SyncedDecisionSecretInput: Codable, Equatable, Sendable {
     public var canCancel: Bool { readOnly != true }
 }
 
+/// Metadata-only preview of an agent-authored Mini App awaiting approval. Never carries secrets.
+public struct SyncedMiniAppDecision: Codable, Equatable, Sendable {
+    public static let codePreviewMaxChars = 4_096
+
+    public let appId: String
+    public let name: String
+    public let description: String
+    public let digest: String
+    public let isUpdate: Bool
+    public let permissions: [String]
+    public let codePreview: String?
+
+    public init(
+        appId: String,
+        name: String,
+        description: String = "",
+        digest: String = "",
+        isUpdate: Bool = false,
+        permissions: [String] = [],
+        codePreview: String? = nil
+    ) {
+        self.appId = appId
+        self.name = name
+        self.description = description
+        self.digest = digest
+        self.isUpdate = isUpdate
+        self.permissions = permissions
+        self.codePreview = codePreview.map { String($0.prefix(Self.codePreviewMaxChars)) }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            appId: try container.decodeIfPresent(String.self, forKey: .appId) ?? "",
+            name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
+            description: try container.decodeIfPresent(String.self, forKey: .description) ?? "",
+            digest: try container.decodeIfPresent(String.self, forKey: .digest) ?? "",
+            isUpdate: try container.decodeIfPresent(Bool.self, forKey: .isUpdate) ?? false,
+            permissions: try container.decodeIfPresent([String].self, forKey: .permissions) ?? [],
+            codePreview: try container.decodeIfPresent(String.self, forKey: .codePreview)
+        )
+    }
+
+    public var shortDigest: String {
+        digest.count > 12 ? String(digest.prefix(12)) : digest
+    }
+}
+
+public enum DecisionLeadingIcon: Equatable, Sendable {
+    case platform(PlatformId)
+    case symbol(String)
+}
+
 public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let source: String
@@ -506,6 +599,10 @@ public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {
     public let resolvedOptionId: String?
     public let options: [SyncedDecisionOption]
     public let secretInput: SyncedDecisionSecretInput?
+    public let callerLabel: String?
+    /// Human-readable origin such as "Dispatch MCP", "Password Vault", "Mini App", or "Peer Sync".
+    public let sourceName: String?
+    public let miniApp: SyncedMiniAppDecision?
 
     public var platform: PlatformId? { PlatformId(rawValue: platformId) }
 
@@ -524,7 +621,10 @@ public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {
         status: String = "pending",
         resolvedOptionId: String? = nil,
         options: [SyncedDecisionOption],
-        secretInput: SyncedDecisionSecretInput? = nil
+        secretInput: SyncedDecisionSecretInput? = nil,
+        callerLabel: String? = nil,
+        sourceName: String? = nil,
+        miniApp: SyncedMiniAppDecision? = nil
     ) {
         self.id = id
         self.source = source
@@ -541,6 +641,9 @@ public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {
         self.resolvedOptionId = resolvedOptionId
         self.options = options
         self.secretInput = secretInput
+        self.callerLabel = callerLabel
+        self.sourceName = sourceName
+        self.miniApp = miniApp
     }
 
     public func isPending(nowMs: Double = Date().timeIntervalSince1970 * 1000) -> Bool {
@@ -550,11 +653,34 @@ public struct SyncedDecision: Codable, Identifiable, Equatable, Sendable {
     }
 
     public var sourceBadge: String {
+        if let sourceName = sourceName?.trimmingCharacters(in: .whitespacesAndNewlines), !sourceName.isEmpty {
+            return sourceName
+        }
         switch source {
         case "hermes": return "Hermes"
         case "muse-sentinel": return "Muse Sentinel"
         case "ds-bot-secret": return "DS Bot"
         default: return "BotArk"
+        }
+    }
+
+    /// Platform icon for bot-backed approvals; a source-specific SF Symbol for internal/MCP/vault/mini-app cards.
+    public var leadingIcon: DecisionLeadingIcon {
+        if miniApp != nil { return .symbol("puzzlepiece.extension") }
+        if secretInput != nil { return .platform(platform ?? .dsBot) }
+        if let lowered = sourceName?.lowercased() {
+            if lowered.contains("mini app") { return .symbol("puzzlepiece.extension") }
+            if lowered.contains("vault") || lowered.contains("password") { return .symbol("key.fill") }
+            if lowered.contains("peer") { return .symbol("person.2.wave.2") }
+            if lowered.contains("dispatch") || lowered.contains("mcp") { return .symbol("shield.lefthalf.filled") }
+        }
+        if source == "internal" { return .symbol("shield.lefthalf.filled") }
+        if let platform { return .platform(platform) }
+        switch source {
+        case "hermes": return .platform(.hermes)
+        case "muse-sentinel": return .platform(.metaMuse)
+        case "ds-bot-secret": return .platform(.dsBot)
+        default: return .symbol("shield.lefthalf.filled")
         }
     }
 }
@@ -589,6 +715,16 @@ public struct SyncedRoomMember: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct SyncedRoomReference: Codable, Equatable, Sendable {
+    public let label: String
+    public let text: String
+
+    public init(label: String, text: String) {
+        self.label = label
+        self.text = text
+    }
+}
+
 public struct SyncedRoomMessage: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let author: String
@@ -599,12 +735,13 @@ public struct SyncedRoomMessage: Codable, Identifiable, Equatable, Sendable {
     public let final: Bool?
     public let handoffBotIds: [String]?
     public let media: [SyncedMediaPart]?
+    public let references: [SyncedRoomReference]?
     public var delivery: String?
     public var error: String?
     var isLocalRelayMessage = false
 
     private enum CodingKeys: String, CodingKey {
-        case id, author, authorBotId, text, createdAt, notice, final, handoffBotIds, media, delivery, error
+        case id, author, authorBotId, text, createdAt, notice, final, handoffBotIds, media, references, delivery, error
     }
 
     public var isUser: Bool {
@@ -621,6 +758,7 @@ public struct SyncedRoomMessage: Codable, Identifiable, Equatable, Sendable {
         final: Bool? = nil,
         handoffBotIds: [String]? = nil,
         media: [SyncedMediaPart]? = nil,
+        references: [SyncedRoomReference]? = nil,
         delivery: String? = nil,
         error: String? = nil
     ) {
@@ -633,6 +771,7 @@ public struct SyncedRoomMessage: Codable, Identifiable, Equatable, Sendable {
         self.final = final
         self.handoffBotIds = handoffBotIds
         self.media = media
+        self.references = references
         self.delivery = delivery
         self.error = error
     }
@@ -682,6 +821,123 @@ public struct SyncedRoomTaskCounts: Codable, Equatable, Sendable {
     }
 }
 
+public struct SyncedRoomBranchOrigin: Codable, Equatable, Sendable {
+    public let parentRoomId: String
+    public let parentMessageId: String
+    public let parentRoomTitle: String?
+    public let branchedAt: Double?
+    public let branchedAtMessageCount: Int?
+
+    public init(
+        parentRoomId: String,
+        parentMessageId: String,
+        parentRoomTitle: String? = nil,
+        branchedAt: Double? = nil,
+        branchedAtMessageCount: Int? = nil
+    ) {
+        self.parentRoomId = parentRoomId
+        self.parentMessageId = parentMessageId
+        self.parentRoomTitle = parentRoomTitle
+        self.branchedAt = branchedAt
+        self.branchedAtMessageCount = branchedAtMessageCount
+    }
+}
+
+/// Bounded per-room local memory mirrored from the desktop (all fields default defensively
+/// so compact or partial desktop payloads still decode).
+public struct SyncedRoomMemory: Codable, Equatable, Sendable {
+    public let coveredCount: Int
+    public let foldedCount: Int
+    public let decisions: [String]
+    public let artifacts: [String]
+    public let digest: [String]
+    public let archivedDecisions: [String]
+    public let notes: String?
+    public let updatedAtMs: Double
+
+    public init(
+        coveredCount: Int = 0,
+        foldedCount: Int = 0,
+        decisions: [String] = [],
+        artifacts: [String] = [],
+        digest: [String] = [],
+        archivedDecisions: [String] = [],
+        notes: String? = nil,
+        updatedAtMs: Double = 0
+    ) {
+        self.coveredCount = coveredCount
+        self.foldedCount = foldedCount
+        self.decisions = decisions
+        self.artifacts = artifacts
+        self.digest = digest
+        self.archivedDecisions = archivedDecisions
+        self.notes = notes
+        self.updatedAtMs = updatedAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            coveredCount: try container.decodeIfPresent(Int.self, forKey: .coveredCount) ?? 0,
+            foldedCount: try container.decodeIfPresent(Int.self, forKey: .foldedCount) ?? 0,
+            decisions: try container.decodeIfPresent([String].self, forKey: .decisions) ?? [],
+            artifacts: try container.decodeIfPresent([String].self, forKey: .artifacts) ?? [],
+            digest: try container.decodeIfPresent([String].self, forKey: .digest) ?? [],
+            archivedDecisions: try container.decodeIfPresent([String].self, forKey: .archivedDecisions) ?? [],
+            notes: try container.decodeIfPresent(String.self, forKey: .notes),
+            updatedAtMs: try container.decodeIfPresent(Double.self, forKey: .updatedAtMs) ?? 0
+        )
+    }
+
+    public var isEmpty: Bool {
+        decisions.isEmpty && artifacts.isEmpty && digest.isEmpty && archivedDecisions.isEmpty &&
+        (notes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+}
+
+public struct SyncedRoomPromptBudget: Codable, Equatable, Sendable {
+    public let preset: String
+    public let maxChars: Int?
+    public let memoryMaxChars: Int?
+    public let recentWindow: Int?
+    public let maxMessageChars: Int?
+
+    public init(
+        preset: String = "default",
+        maxChars: Int? = nil,
+        memoryMaxChars: Int? = nil,
+        recentWindow: Int? = nil,
+        maxMessageChars: Int? = nil
+    ) {
+        self.preset = preset
+        self.maxChars = maxChars
+        self.memoryMaxChars = memoryMaxChars
+        self.recentWindow = recentWindow
+        self.maxMessageChars = maxMessageChars
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            preset: try container.decodeIfPresent(String.self, forKey: .preset) ?? "default",
+            maxChars: try container.decodeIfPresent(Int.self, forKey: .maxChars),
+            memoryMaxChars: try container.decodeIfPresent(Int.self, forKey: .memoryMaxChars),
+            recentWindow: try container.decodeIfPresent(Int.self, forKey: .recentWindow),
+            maxMessageChars: try container.decodeIfPresent(Int.self, forKey: .maxMessageChars)
+        )
+    }
+
+    public var presetLabel: String {
+        switch preset {
+        case "compact": return String(localized: "Compact")
+        case "default": return String(localized: "Default")
+        case "large": return String(localized: "Large")
+        case "custom": return String(localized: "Custom")
+        default: return preset
+        }
+    }
+}
+
 public struct SyncedRoom: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let title: String
@@ -700,6 +956,9 @@ public struct SyncedRoom: Codable, Identifiable, Equatable, Sendable {
     public let tasks: [SyncedRoomTask]
     public var messages: [SyncedRoomMessage]
     public let liveReply: SyncedRoomMessage?
+    public let branchOrigin: SyncedRoomBranchOrigin?
+    public let memory: SyncedRoomMemory?
+    public let promptBudget: SyncedRoomPromptBudget?
     public let updatedAtMs: Double
 
     public init(
@@ -720,6 +979,9 @@ public struct SyncedRoom: Codable, Identifiable, Equatable, Sendable {
         tasks: [SyncedRoomTask] = [],
         messages: [SyncedRoomMessage] = [],
         liveReply: SyncedRoomMessage? = nil,
+        branchOrigin: SyncedRoomBranchOrigin? = nil,
+        memory: SyncedRoomMemory? = nil,
+        promptBudget: SyncedRoomPromptBudget? = nil,
         updatedAtMs: Double = 0
     ) {
         self.id = id
@@ -739,11 +1001,172 @@ public struct SyncedRoom: Codable, Identifiable, Equatable, Sendable {
         self.tasks = tasks
         self.messages = messages
         self.liveReply = liveReply
+        self.branchOrigin = branchOrigin
+        self.memory = memory
+        self.promptBudget = promptBudget
         self.updatedAtMs = updatedAtMs
     }
 
     public var displayText: String {
         goal.isEmpty ? title : goal
+    }
+}
+
+/// Live bot turn or collaboration room round mirrored from the desktop (`live-runs-v1`).
+/// Decoded defensively so unknown future platforms or partial payloads never break a snapshot.
+public struct SyncedLiveRun: Codable, Identifiable, Equatable, Sendable {
+    public static let summaryMaxChars = 240
+
+    public let runId: String
+    /// "bot" | "room"
+    public let kind: String
+    public let botId: String?
+    public let botName: String
+    public let platformId: PlatformId?
+    public let roomId: String?
+    public let roomTitle: String?
+    /// "queued" | "connecting" | "streaming" | "waiting_tool" | "waiting_approval" | "retrying"
+    public let phase: String
+    /// Epoch milliseconds.
+    public let startedAt: Double
+    /// Epoch milliseconds.
+    public let lastActivityAt: Double
+    public let stuck: Bool
+    public let lastSummary: String?
+
+    public var id: String { runId }
+    public var isRoom: Bool { kind == "room" }
+
+    public init(
+        runId: String,
+        kind: String,
+        botId: String? = nil,
+        botName: String,
+        platformId: PlatformId? = nil,
+        roomId: String? = nil,
+        roomTitle: String? = nil,
+        phase: String,
+        startedAt: Double,
+        lastActivityAt: Double,
+        stuck: Bool = false,
+        lastSummary: String? = nil
+    ) {
+        self.runId = runId
+        self.kind = kind
+        self.botId = botId
+        self.botName = botName
+        self.platformId = platformId
+        self.roomId = roomId
+        self.roomTitle = roomTitle
+        self.phase = phase
+        self.startedAt = startedAt
+        self.lastActivityAt = lastActivityAt
+        self.stuck = stuck
+        self.lastSummary = lastSummary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let started = try container.decodeIfPresent(Double.self, forKey: .startedAt) ?? 0
+        self.init(
+            runId: try container.decode(String.self, forKey: .runId),
+            kind: try container.decodeIfPresent(String.self, forKey: .kind) ?? "bot",
+            botId: try container.decodeIfPresent(String.self, forKey: .botId),
+            botName: try container.decodeIfPresent(String.self, forKey: .botName) ?? "",
+            platformId: (try? container.decodeIfPresent(PlatformId.self, forKey: .platformId)) ?? nil,
+            roomId: try container.decodeIfPresent(String.self, forKey: .roomId),
+            roomTitle: try container.decodeIfPresent(String.self, forKey: .roomTitle),
+            phase: try container.decodeIfPresent(String.self, forKey: .phase) ?? "connecting",
+            startedAt: started,
+            lastActivityAt: try container.decodeIfPresent(Double.self, forKey: .lastActivityAt) ?? started,
+            stuck: try container.decodeIfPresent(Bool.self, forKey: .stuck) ?? false,
+            lastSummary: try container.decodeIfPresent(String.self, forKey: .lastSummary)
+        )
+    }
+
+    /// Primary label for the row: the room title for room runs when available, else the bot name.
+    public var displayTitle: String {
+        if isRoom, let title = roomTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return title
+        }
+        let trimmedBot = botName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedBot.isEmpty { return trimmedBot }
+        return roomTitle ?? ""
+    }
+
+    public var localizedPhaseLabel: String {
+        switch phase {
+        case "queued": return String(localized: "Queued")
+        case "connecting": return String(localized: "Connecting")
+        case "streaming": return String(localized: "Streaming")
+        case "waiting_tool": return String(localized: "Waiting on tool")
+        case "waiting_approval": return String(localized: "Waiting for approval")
+        case "retrying": return String(localized: "Retrying")
+        default: return phase
+        }
+    }
+
+    /// Strips control/bidi characters, collapses whitespace, and caps length for safe display.
+    public var sanitizedSummary: String? {
+        Self.sanitizeSummary(lastSummary)
+    }
+
+    public static func sanitizeSummary(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var scalars = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" || scalar == "\t" {
+                scalars.append(" ")
+                continue
+            }
+            if CharacterSet.controlCharacters.contains(scalar) { continue }
+            switch scalar.value {
+            case 0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069:
+                continue
+            default:
+                scalars.append(scalar)
+            }
+        }
+        let collapsed = String(scalars)
+            .split(separator: " ", omittingEmptySubsequences: true)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return nil }
+        return String(collapsed.prefix(summaryMaxChars))
+    }
+
+    /// Deterministic display order mirroring the desktop Live Runs panel: stuck first, then
+    /// approval waits, then retries, then longest-running (oldest `startedAt`), then `runId`.
+    public static func displayPriority(_ run: SyncedLiveRun) -> Int {
+        if run.stuck { return 0 }
+        if run.phase == "waiting_approval" { return 1 }
+        if run.phase == "retrying" { return 2 }
+        return 3
+    }
+
+    public static func sortForDisplay(_ runs: [SyncedLiveRun]) -> [SyncedLiveRun] {
+        runs.sorted { lhs, rhs in
+            let lp = displayPriority(lhs)
+            let rp = displayPriority(rhs)
+            if lp != rp { return lp < rp }
+            if lhs.startedAt != rhs.startedAt { return lhs.startedAt < rhs.startedAt }
+            return lhs.runId < rhs.runId
+        }
+    }
+}
+
+/// Pure elapsed-time formatter for Live Runs rows (`0:07`, `3:12`, `1:04:09`).
+public enum LiveRunElapsedFormatter {
+    public static func string(startedAtMs: Double, nowMs: Double) -> String {
+        guard startedAtMs.isFinite, startedAtMs > 0, nowMs.isFinite else { return "0:00" }
+        let totalSeconds = Int(max(0, (nowMs - startedAtMs) / 1000).rounded(.down))
+        let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
+        let seconds = totalSeconds % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%d:%02d", minutes, seconds)
     }
 }
 
@@ -759,6 +1182,8 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
     public var approvals: [String: [SyncedApproval]]
     public var rooms: [SyncedRoom]?
     public var decisions: [SyncedDecision]?
+    /// `live-runs-v1` active runs; absent on older desktops.
+    public var activeRuns: [SyncedLiveRun]? = nil
 
     public static let empty = WorkspaceSnapshot(
         version: 1,
@@ -771,7 +1196,8 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
         messages: [:],
         approvals: [:],
         rooms: [],
-        decisions: nil
+        decisions: nil,
+        activeRuns: nil
     )
 
     public var collaborationRooms: [SyncedRoom] { rooms ?? [] }
@@ -807,6 +1233,354 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
             return copy
         }
         return result
+    }
+}
+
+public struct WorkspaceSnapshotMessagesPatch: Codable, Equatable, Sendable {
+    public let upsert: [String: [SyncedMessage]]
+    public let remove: [String]
+
+    public init(upsert: [String: [SyncedMessage]] = [:], remove: [String] = []) {
+        self.upsert = upsert
+        self.remove = remove
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            upsert: try container.decodeIfPresent([String: [SyncedMessage]].self, forKey: .upsert) ?? [:],
+            remove: try container.decodeIfPresent([String].self, forKey: .remove) ?? []
+        )
+    }
+}
+
+/// Either a full `SyncedRoom` or a partial dirty-field delta keyed by `id`.
+public struct SyncedRoomPatch: Codable, Equatable, Sendable {
+    public let id: String
+    public let title: String?
+    public let pinned: Bool?
+    public let mode: String?
+    public let coordinatorId: String?
+    public let goal: String?
+    public let isFinal: Bool?
+    public let running: Bool?
+    public let speaker: String?
+    public let turn: Int?
+    public let turnLimit: Int?
+    public let error: String?
+    public let taskCounts: SyncedRoomTaskCounts?
+    public let members: [SyncedRoomMember]?
+    public let tasks: [SyncedRoomTask]?
+    public let messages: [SyncedRoomMessage]?
+    public let liveReply: SyncedRoomMessage?
+    public let branchOrigin: SyncedRoomBranchOrigin?
+    public let memory: SyncedRoomMemory?
+    public let promptBudget: SyncedRoomPromptBudget?
+    public let updatedAtMs: Double?
+
+    public init(room: SyncedRoom) {
+        self.id = room.id
+        self.title = room.title
+        self.pinned = room.pinned
+        self.mode = room.mode
+        self.coordinatorId = room.coordinatorId
+        self.goal = room.goal
+        self.isFinal = room.isFinal
+        self.running = room.running
+        self.speaker = room.speaker
+        self.turn = room.turn
+        self.turnLimit = room.turnLimit
+        self.error = room.error
+        self.taskCounts = room.taskCounts
+        self.members = room.members
+        self.tasks = room.tasks
+        self.messages = room.messages
+        self.liveReply = room.liveReply
+        self.branchOrigin = room.branchOrigin
+        self.memory = room.memory
+        self.promptBudget = room.promptBudget
+        self.updatedAtMs = room.updatedAtMs
+    }
+
+    /// Mirrors `isFullSyncedRoom` in `src/shared/mobileSync.ts`: every non-optional room field is present.
+    public var fullRoom: SyncedRoom? {
+        guard let title, let mode, let goal, let isFinal, let running, let turnLimit,
+              let taskCounts, let members, let tasks, let messages, let updatedAtMs else {
+            return nil
+        }
+        return SyncedRoom(
+            id: id,
+            title: title,
+            pinned: pinned,
+            mode: mode,
+            coordinatorId: coordinatorId,
+            goal: goal,
+            isFinal: isFinal,
+            running: running,
+            speaker: speaker,
+            turn: turn,
+            turnLimit: turnLimit,
+            error: error,
+            taskCounts: taskCounts,
+            members: members,
+            tasks: tasks,
+            messages: messages,
+            liveReply: liveReply,
+            branchOrigin: branchOrigin,
+            memory: memory,
+            promptBudget: promptBudget,
+            updatedAtMs: updatedAtMs
+        )
+    }
+
+    public func applying(to base: SyncedRoom) -> SyncedRoom {
+        if let full = fullRoom { return full }
+        return SyncedRoom(
+            id: base.id,
+            title: title ?? base.title,
+            pinned: pinned ?? base.pinned,
+            mode: mode ?? base.mode,
+            coordinatorId: coordinatorId ?? base.coordinatorId,
+            goal: goal ?? base.goal,
+            isFinal: isFinal ?? base.isFinal,
+            running: running ?? base.running,
+            speaker: speaker ?? base.speaker,
+            turn: turn ?? base.turn,
+            turnLimit: turnLimit ?? base.turnLimit,
+            error: error ?? base.error,
+            taskCounts: taskCounts ?? base.taskCounts,
+            members: members ?? base.members,
+            tasks: tasks ?? base.tasks,
+            messages: messages ?? base.messages,
+            liveReply: liveReply ?? base.liveReply,
+            branchOrigin: branchOrigin ?? base.branchOrigin,
+            memory: memory ?? base.memory,
+            promptBudget: promptBudget ?? base.promptBudget,
+            updatedAtMs: updatedAtMs ?? base.updatedAtMs
+        )
+    }
+}
+
+public struct WorkspaceSnapshotRoomsPatch: Codable, Equatable, Sendable {
+    public let upsert: [SyncedRoomPatch]
+    public let remove: [String]
+
+    public init(upsert: [SyncedRoomPatch] = [], remove: [String] = []) {
+        self.upsert = upsert
+        self.remove = remove
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            upsert: try container.decodeIfPresent([SyncedRoomPatch].self, forKey: .upsert) ?? [],
+            remove: try container.decodeIfPresent([String].self, forKey: .remove) ?? []
+        )
+    }
+}
+
+/// Dirty-section snapshot delta mirroring `MobileWorkspaceSnapshotPatch` in `src/shared/mobileSync.ts`.
+public struct WorkspaceSnapshotPatch: Codable, Equatable, Sendable {
+    public let epoch: String
+    public let baseRevision: Int
+    public let revision: Int
+    public let updatedAtMs: Double
+    public let selectedBotId: String?
+    /// Distinguishes `"selectedBotId": null` (clear selection) from an omitted key (keep base selection).
+    public let hasSelectedBotId: Bool
+    public let groups: [SyncedGroup]?
+    public let bots: [SyncedBot]?
+    public let accounts: [String: SyncedAccount]?
+    public let approvals: [String: [SyncedApproval]]?
+    public let messages: WorkspaceSnapshotMessagesPatch?
+    public let rooms: WorkspaceSnapshotRoomsPatch?
+    public let decisions: [SyncedDecision]?
+    public let activeRuns: [SyncedLiveRun]?
+    /// Distinguishes `"activeRuns": null` (clear runs) from an omitted key (keep base runs).
+    public let hasActiveRuns: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case epoch, baseRevision, revision, updatedAtMs, selectedBotId
+        case groups, bots, accounts, approvals, messages, rooms, decisions, activeRuns
+    }
+
+    public init(
+        epoch: String,
+        baseRevision: Int,
+        revision: Int,
+        updatedAtMs: Double,
+        selectedBotId: String? = nil,
+        hasSelectedBotId: Bool = false,
+        groups: [SyncedGroup]? = nil,
+        bots: [SyncedBot]? = nil,
+        accounts: [String: SyncedAccount]? = nil,
+        approvals: [String: [SyncedApproval]]? = nil,
+        messages: WorkspaceSnapshotMessagesPatch? = nil,
+        rooms: WorkspaceSnapshotRoomsPatch? = nil,
+        decisions: [SyncedDecision]? = nil,
+        activeRuns: [SyncedLiveRun]? = nil,
+        hasActiveRuns: Bool = false
+    ) {
+        self.epoch = epoch
+        self.baseRevision = baseRevision
+        self.revision = revision
+        self.updatedAtMs = updatedAtMs
+        self.selectedBotId = selectedBotId
+        self.hasSelectedBotId = hasSelectedBotId || selectedBotId != nil
+        self.groups = groups
+        self.bots = bots
+        self.accounts = accounts
+        self.approvals = approvals
+        self.messages = messages
+        self.rooms = rooms
+        self.decisions = decisions
+        self.activeRuns = activeRuns
+        self.hasActiveRuns = hasActiveRuns || activeRuns != nil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.epoch = try container.decode(String.self, forKey: .epoch)
+        self.baseRevision = try container.decode(Int.self, forKey: .baseRevision)
+        self.revision = try container.decode(Int.self, forKey: .revision)
+        self.updatedAtMs = try container.decodeIfPresent(Double.self, forKey: .updatedAtMs) ?? 0
+        self.hasSelectedBotId = container.contains(.selectedBotId)
+        self.selectedBotId = try container.decodeIfPresent(String.self, forKey: .selectedBotId)
+        self.groups = try container.decodeIfPresent([SyncedGroup].self, forKey: .groups)
+        self.bots = try container.decodeIfPresent([SyncedBot].self, forKey: .bots)
+        self.accounts = try container.decodeIfPresent([String: SyncedAccount].self, forKey: .accounts)
+        self.approvals = try container.decodeIfPresent([String: [SyncedApproval]].self, forKey: .approvals)
+        self.messages = try container.decodeIfPresent(WorkspaceSnapshotMessagesPatch.self, forKey: .messages)
+        self.rooms = try container.decodeIfPresent(WorkspaceSnapshotRoomsPatch.self, forKey: .rooms)
+        self.decisions = try container.decodeIfPresent([SyncedDecision].self, forKey: .decisions)
+        self.hasActiveRuns = container.contains(.activeRuns)
+        self.activeRuns = try container.decodeIfPresent([SyncedLiveRun].self, forKey: .activeRuns)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(epoch, forKey: .epoch)
+        try container.encode(baseRevision, forKey: .baseRevision)
+        try container.encode(revision, forKey: .revision)
+        try container.encode(updatedAtMs, forKey: .updatedAtMs)
+        if hasSelectedBotId {
+            try container.encode(selectedBotId, forKey: .selectedBotId)
+        }
+        try container.encodeIfPresent(groups, forKey: .groups)
+        try container.encodeIfPresent(bots, forKey: .bots)
+        try container.encodeIfPresent(accounts, forKey: .accounts)
+        try container.encodeIfPresent(approvals, forKey: .approvals)
+        try container.encodeIfPresent(messages, forKey: .messages)
+        try container.encodeIfPresent(rooms, forKey: .rooms)
+        try container.encodeIfPresent(decisions, forKey: .decisions)
+        if hasActiveRuns {
+            try container.encode(activeRuns, forKey: .activeRuns)
+        }
+    }
+}
+
+/// Applies a dirty-section delta immutably, mirroring `applyMobileSnapshotPatch` in `src/shared/mobileSync.ts`.
+public func applySnapshotPatch(
+    base: WorkspaceSnapshot,
+    patch: WorkspaceSnapshotPatch
+) -> WorkspaceSnapshot {
+    var messages = base.messages
+    if let patchMessages = patch.messages {
+        var next = base.messages
+        for botId in patchMessages.remove {
+            next.removeValue(forKey: botId)
+        }
+        for (botId, list) in patchMessages.upsert {
+            next[botId] = list
+        }
+        messages = next
+    }
+
+    var rooms = base.rooms
+    if let patchRooms = patch.rooms {
+        let removed = Set(patchRooms.remove)
+        var upsertById: [String: SyncedRoomPatch] = [:]
+        for delta in patchRooms.upsert {
+            upsertById[delta.id] = delta
+        }
+        var seen = Set<String>()
+        var merged: [SyncedRoom] = []
+        for room in base.rooms ?? [] {
+            if removed.contains(room.id) { continue }
+            seen.insert(room.id)
+            if let delta = upsertById[room.id] {
+                merged.append(delta.applying(to: room))
+            } else {
+                merged.append(room)
+            }
+        }
+        for delta in patchRooms.upsert where !seen.contains(delta.id) && !removed.contains(delta.id) {
+            if let full = delta.fullRoom {
+                merged.append(full)
+            }
+        }
+        rooms = merged
+    }
+
+    var next = base
+    next.version = 1
+    next.updatedAtMs = patch.updatedAtMs
+    if patch.hasSelectedBotId {
+        next.selectedBotId = patch.selectedBotId
+    }
+    if let groups = patch.groups { next.groups = groups }
+    if let bots = patch.bots { next.bots = bots }
+    if let accounts = patch.accounts { next.accounts = accounts }
+    if let approvals = patch.approvals { next.approvals = approvals }
+    next.messages = messages
+    next.rooms = rooms
+    if let decisions = patch.decisions { next.decisions = decisions }
+    if patch.hasActiveRuns { next.activeRuns = patch.activeRuns }
+    return next
+}
+
+public enum SnapshotPatchApplyResult: Equatable, Sendable {
+    case applied(WorkspaceSnapshot)
+    case ignoredDuplicate
+    case requiresFullSnapshot
+}
+
+/// Tracks the desktop's `(epoch, revision)` so `snapshot_patch` frames apply only when they
+/// continue directly from the snapshot in hand; any epoch change or revision gap asks for a full resync.
+public struct SnapshotRevisionTracker: Equatable, Sendable {
+    public private(set) var epoch: String?
+    public private(set) var revision: Int?
+
+    public init(epoch: String? = nil, revision: Int? = nil) {
+        self.epoch = epoch
+        self.revision = revision
+    }
+
+    public mutating func recordFullSnapshot(revision: Int?, epoch: String? = nil) {
+        self.revision = revision
+        self.epoch = revision == nil ? nil : epoch
+    }
+
+    public mutating func reset() {
+        epoch = nil
+        revision = nil
+    }
+
+    public mutating func apply(
+        _ patch: WorkspaceSnapshotPatch,
+        to base: WorkspaceSnapshot
+    ) -> SnapshotPatchApplyResult {
+        guard let currentRevision = revision else { return .requiresFullSnapshot }
+        guard patch.revision > patch.baseRevision else { return .requiresFullSnapshot }
+        if let knownEpoch = epoch {
+            if patch.epoch != knownEpoch { return .requiresFullSnapshot }
+            if patch.revision <= currentRevision { return .ignoredDuplicate }
+        }
+        guard patch.baseRevision == currentRevision else { return .requiresFullSnapshot }
+        let applied = applySnapshotPatch(base: base, patch: patch)
+        epoch = patch.epoch
+        revision = patch.revision
+        return .applied(applied)
     }
 }
 
@@ -936,6 +1710,36 @@ public struct CreateRoomApiResponse: Decodable, Sendable {
     public let message: String?
 }
 
+public struct SendConclusionRequest: Encodable, Equatable, Sendable {
+    public let messageId: String
+
+    public init(messageId: String) {
+        self.messageId = messageId
+    }
+}
+
+public struct SendConclusionApiResponse: Decodable, Equatable, Sendable {
+    public let ok: Bool?
+    public let messageId: String?
+    public let parentRoomId: String?
+    public let code: String?
+    public let message: String?
+
+    public init(
+        ok: Bool? = nil,
+        messageId: String? = nil,
+        parentRoomId: String? = nil,
+        code: String? = nil,
+        message: String? = nil
+    ) {
+        self.ok = ok
+        self.messageId = messageId
+        self.parentRoomId = parentRoomId
+        self.code = code
+        self.message = message
+    }
+}
+
 public struct DecideDecisionRequest: Encodable, Equatable, Sendable {
     public let optionId: String
     public let clientRequestId: String
@@ -964,6 +1768,142 @@ public struct DecideDecisionApiResponse: Decodable, Equatable, Sendable {
     public let alreadyResolved: Bool?
     public let code: String?
     public let message: String?
+}
+
+/// `POST /api/mobile/v1/live-runs/:runId/stop` response (`200 { ok, stopped }` or `404 { ok: false, code: "run_not_found" }`).
+public struct StopLiveRunApiResponse: Decodable, Equatable, Sendable {
+    public let ok: Bool
+    public let stopped: Bool?
+    public let code: String?
+    public let message: String?
+
+    public init(ok: Bool, stopped: Bool? = nil, code: String? = nil, message: String? = nil) {
+        self.ok = ok
+        self.stopped = stopped
+        self.code = code
+        self.message = message
+    }
+
+    public var isRunNotFound: Bool { !ok && code == "run_not_found" }
+}
+
+/// Composer prompt template mirrored from the desktop (`GET /api/mobile/v1/prompt-templates`).
+public struct SyncedPromptTemplate: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let description: String?
+    public let trigger: String?
+    public let category: String?
+    public let body: String
+    public let variables: [String]
+    public let updatedAt: Double
+
+    public init(
+        id: String,
+        title: String,
+        description: String? = nil,
+        trigger: String? = nil,
+        category: String? = nil,
+        body: String,
+        variables: [String] = [],
+        updatedAt: Double = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.description = description
+        self.trigger = trigger
+        self.category = category
+        self.body = body
+        self.variables = variables
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let body = try container.decodeIfPresent(String.self, forKey: .body) ?? ""
+        let decodedVariables = try container.decodeIfPresent([String].self, forKey: .variables)
+        self.init(
+            id: try container.decode(String.self, forKey: .id),
+            title: try container.decodeIfPresent(String.self, forKey: .title) ?? "",
+            description: try container.decodeIfPresent(String.self, forKey: .description),
+            trigger: try container.decodeIfPresent(String.self, forKey: .trigger),
+            category: try container.decodeIfPresent(String.self, forKey: .category),
+            body: body,
+            variables: decodedVariables ?? PromptTemplateEngine.extractVariables(in: body),
+            updatedAt: try container.decodeIfPresent(Double.self, forKey: .updatedAt) ?? 0
+        )
+    }
+
+    /// User-fillable `{{variable}}` names (reserved `date`/`bot`/`clipboard`/`cursor` excluded).
+    /// Prefers the server list when present and falls back to scanning the body.
+    public var fillableVariables: [String] {
+        let reserved = Set(PromptTemplateEngine.reservedVariables)
+        let source = variables.isEmpty ? PromptTemplateEngine.extractVariables(in: body) : variables
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in source {
+            guard let name = PromptTemplateEngine.normalizeVariableName(raw),
+                  !reserved.contains(name),
+                  seen.insert(name).inserted else { continue }
+            result.append(name)
+        }
+        return result
+    }
+}
+
+public struct PromptTemplatesApiResponse: Decodable, Equatable, Sendable {
+    public let ok: Bool
+    public let templates: [SyncedPromptTemplate]?
+    public let code: String?
+    public let message: String?
+}
+
+public enum TranscriptExportFormat: String, Codable, CaseIterable, Identifiable, Sendable {
+    case md
+    case json
+
+    public var id: String { rawValue }
+    public var fileExtension: String { rawValue }
+}
+
+/// `GET /api/mobile/v1/bots/:botId/export` and `/rooms/:roomId/export` payload.
+public struct TranscriptExportResult: Decodable, Equatable, Sendable {
+    public let ok: Bool
+    public let format: String
+    public let filename: String
+    public let mimeType: String
+    public let content: String
+    public let truncated: Bool
+
+    public init(
+        ok: Bool = true,
+        format: String,
+        filename: String,
+        mimeType: String,
+        content: String,
+        truncated: Bool = false
+    ) {
+        self.ok = ok
+        self.format = format
+        self.filename = filename
+        self.mimeType = mimeType
+        self.content = content
+        self.truncated = truncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        self.format = try container.decodeIfPresent(String.self, forKey: .format) ?? "md"
+        self.filename = try container.decodeIfPresent(String.self, forKey: .filename) ?? ""
+        self.mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType) ?? "text/plain"
+        self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
+        self.truncated = try container.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, format, filename, mimeType, content, truncated
+    }
 }
 
 /// Reuses one idempotency key across retries of the same `[decisionId, optionId]` tap.
@@ -1103,6 +2043,9 @@ public struct OfflineSyncInnerPayload: Codable, Sendable {
 public struct MobileWsEnvelope: Codable, Sendable {
     public let type: String
     public let snapshot: WorkspaceSnapshot?
+    public let snapshotRevision: Int?
+    public let snapshotEpoch: String?
+    public let patch: WorkspaceSnapshotPatch?
     public let botId: String?
     public let accountId: String?
     public let messageId: String?

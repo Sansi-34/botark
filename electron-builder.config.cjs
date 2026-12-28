@@ -47,6 +47,12 @@ module.exports = {
       from: 'build/icon.png',
       to: 'icon.png'
     },
+    // Bundlers strip license comments from minified chunks, so ship third-party
+    // attributions (e.g. Bloub MIT) alongside the packaged app.
+    {
+      from: 'THIRD_PARTY_NOTICES.md',
+      to: 'THIRD_PARTY_NOTICES.md'
+    },
     ...(hasBundledTunnelBin
       ? [
           {

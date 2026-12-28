@@ -2,6 +2,7 @@ import type { CredentialVaultBridge } from './credentialVault'
 import type { DispatchMcpBridge } from './dispatchMcp'
 import type { NotificationsBridge } from './notifications'
 import type { OutboxBridge } from './outbox'
+import type { PromptTemplatesBridge } from './promptTemplates'
 import type { SchedulesBridge } from './schedules'
 import type {
   TodayAuthStatus,
@@ -111,9 +112,14 @@ import type {
   MobileRoomCreateCommand,
   MobileRoomCreateResult,
   MobileRoomSendCommand,
+  MobileRoomSendConclusionCommand,
+  MobileRoomSendConclusionResult,
   MobileSendCommand,
   MobileSendResult,
+  MobileSyncBindMode,
   MobileSyncStateView,
+  MobileTranscriptExportCommand,
+  MobileTranscriptExportResult,
   MobileWorkspaceSnapshot
 } from './mobileSync'
 
@@ -162,6 +168,8 @@ export interface MuseBridge {
   /** Show the hidden login window (manual checkpoint). False when none is open. */
   showLogin(accountId: string): Promise<boolean>
   getQuota(accountId: string): Promise<MuseQuotaSnapshot | null>
+  getBackgroundOnline?(accountId: string): Promise<boolean>
+  setBackgroundOnline?(accountId: string, enabled: boolean): Promise<boolean>
   refreshQuota(accountId: string): Promise<MuseQuotaSnapshot>
   getInvite(accountId: string): Promise<MuseInviteSnapshot | null>
   refreshInvite(accountId: string): Promise<MuseInviteSnapshot>
@@ -226,6 +234,12 @@ export interface UpdateBridge {
   check(): Promise<{ ok: true }>
   install(): Promise<{ ok: true }>
   version(): Promise<string>
+  /** Re-open the dedicated update popup for the latest known update, if any. */
+  openPrompt(): Promise<{ ok: true }>
+  /** Read the persisted background update-check preference (default: true). */
+  getAutoCheck(): Promise<{ autoCheckForUpdates: boolean }>
+  /** Persist and immediately apply the background update-check preference. */
+  setAutoCheck(enabled: boolean): Promise<{ autoCheckForUpdates: boolean }>
   onEvent(listener: (event: UpdateStatusEvent) => void): () => void
 }
 
@@ -349,6 +363,7 @@ export interface MobileSyncBridge {
   start(): Promise<MobileSyncStateView>
   stop(): Promise<MobileSyncStateView>
   rotatePairing(): Promise<MobileSyncStateView>
+  setBindMode(mode: MobileSyncBindMode): Promise<MobileSyncStateView>
   setIncludeDirectCredentials(enabled: boolean): Promise<MobileSyncStateView>
   revokeDevice(deviceId: string): Promise<MobileSyncStateView>
   exportOfflineBundle(): Promise<
@@ -362,11 +377,19 @@ export interface MobileSyncBridge {
   onCommand(listener: (command: MobileRelayCommand) => void): () => void
   onSendCommand(listener: (command: MobileSendCommand) => MobileSendResult): () => void
   onSendRoomCommand(listener: (command: MobileRoomSendCommand) => MobileSendResult): () => void
+  onSendConclusionCommand?(
+    listener: (command: MobileRoomSendConclusionCommand) => MobileRoomSendConclusionResult
+  ): () => void
   onCreateRoomCommand?(listener: (command: MobileRoomCreateCommand) => MobileRoomCreateResult): () => void
   onDecideDecisionCommand?(
     listener: (
       command: import('./mobileSync').MobileDecisionDecideCommand
     ) => Promise<import('./mobileSync').MobileDecisionDecideResult> | import('./mobileSync').MobileDecisionDecideResult
+  ): () => void
+  onExportTranscriptCommand?(
+    listener: (
+      command: MobileTranscriptExportCommand
+    ) => Promise<MobileTranscriptExportResult> | MobileTranscriptExportResult
   ): () => void
 }
 
@@ -410,11 +433,17 @@ export interface BotHubBridge {
   readonly slack?: SlackBridge
   readonly workspace?: WorkspaceBridge
   readonly workspacePortal?: PortalBridge
+  readonly projects?: import('./projects').ProjectsBridge
   readonly dispatchMcp?: DispatchMcpBridge
+  readonly dispatchRuntime?: import('./dispatchMcp').DispatchRuntimeBridge
+  readonly dispatchRuns?: import('./dispatchMcp').DispatchRunsBridge
   readonly credentialVault?: CredentialVaultBridge
   readonly notifications?: NotificationsBridge
   readonly schedules?: SchedulesBridge
   readonly outbox?: OutboxBridge
+  readonly promptTemplates?: PromptTemplatesBridge
+  readonly sidebarVisibility?: import('./sidebarVisibility').SidebarVisibilityBridge
   readonly vault?: VaultBridge
   readonly transcriptExport?: import('./transcriptExport').TranscriptExportBridge
+  readonly tray?: import('./tray').TrayBridge
 }

@@ -14,15 +14,24 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -47,11 +56,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qybaihe.botark.model.DecisionCardFeedback
+import com.qybaihe.botark.model.DecisionIconKind
 import com.qybaihe.botark.model.PendingApprovalItem
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedDecision
 import com.qybaihe.botark.model.SyncedDecisionOption
 import com.qybaihe.botark.model.SyncedDecisionSecretInput
+import com.qybaihe.botark.model.SyncedMiniAppDecision
+import com.qybaihe.botark.model.iconKind
 import com.qybaihe.botark.ui.components.PlatformBadgePill
 import com.qybaihe.botark.ui.components.PlatformIcon
 import com.qybaihe.botark.ui.theme.ArkColors
@@ -156,6 +168,7 @@ fun ApprovalsScreen(
                             DecisionCard(
                                 decision = decision,
                                 botName = state.botName(decision),
+                                hasMatchedAccount = state.hasMatchedBotOrAccount(decision),
                                 isBusy = decision.id in state.decidingDecisionIds,
                                 submittingOptionId = state.decidingOptionByDecisionId[decision.id],
                                 feedback = state.decisionFeedback[decision.id],
@@ -185,6 +198,7 @@ fun ApprovalsScreen(
 private fun DecisionCard(
     decision: SyncedDecision,
     botName: String,
+    hasMatchedAccount: Boolean,
     isBusy: Boolean,
     submittingOptionId: String?,
     feedback: DecisionCardFeedback?,
@@ -192,7 +206,6 @@ private fun DecisionCard(
     onChoose: (SyncedDecisionOption) -> Unit
 ) {
     val shape = RoundedCornerShape(18.dp)
-    val platform = decision.platform ?: if (decision.source == "hermes") PlatformId.HERMES else PlatformId.META_MUSE
     Column(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier
@@ -204,13 +217,22 @@ private fun DecisionCard(
             .padding(14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            PlatformIcon(platform, size = 17.dp)
-            Text(botName, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+            DecisionSourceIcon(decision = decision, hasMatchedAccount = hasMatchedAccount, palette = palette)
+            Text(
+                text = botName,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
             Text(
                 text = decision.sourceBadge,
                 fontSize = 10.sp,
                 fontFamily = ArkSansFamily,
                 color = palette.textSecondary,
+                maxLines = 1,
                 modifier = Modifier
                     .clip(CircleShape)
                     .background(palette.subtleFill)
@@ -225,13 +247,25 @@ private fun DecisionCard(
             )
         }
 
-        Text(
-            text = tr(decision.title),
-            fontSize = 14.sp,
-            fontFamily = ArkSansFamily,
-            fontWeight = FontWeight.SemiBold,
-            color = palette.textPrimary
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                text = tr(decision.title),
+                fontSize = 14.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary
+            )
+            decision.callerLabel?.trim()?.takeIf { it.isNotEmpty() }?.let { caller ->
+                Text(
+                    text = tr("来自 $caller"),
+                    fontSize = 11.sp,
+                    fontFamily = ArkSansFamily,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                )
+            }
+        }
 
         if (!decision.detail.isNullOrBlank()) {
             Text(
@@ -245,6 +279,10 @@ private fun DecisionCard(
                     .background(palette.subtleFill)
                     .padding(10.dp)
             )
+        }
+
+        decision.miniApp?.let { miniApp ->
+            MiniAppDecisionBlock(miniApp = miniApp, palette = palette)
         }
 
         if (feedback != null) {
@@ -266,6 +304,163 @@ private fun DecisionCard(
                         onClick = { if (!isBusy) onChoose(option) }
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Platform mark only when the decision resolves to a synced bot/account; internal
+ * sources (Mini App / Password Vault / Dispatch MCP / Peer Sync) carry a wire
+ * placeholder `platformId: "grok"` and get a neutral per-source Material icon.
+ */
+@Composable
+internal fun DecisionSourceIcon(decision: SyncedDecision, hasMatchedAccount: Boolean, palette: ArkPalette) {
+    val kind = decision.iconKind(hasMatchedAccount)
+    if (kind == DecisionIconKind.PLATFORM) {
+        decision.platform?.let { platform ->
+            PlatformIcon(platform, size = 17.dp)
+            return
+        }
+    }
+    val (icon, tint) = when (kind) {
+        DecisionIconKind.MINI_APP -> Icons.Rounded.Extension to palette.prismViolet
+        DecisionIconKind.VAULT_KEY -> Icons.Rounded.Key to palette.amber
+        DecisionIconKind.HUB -> Icons.Rounded.Hub to palette.accent
+        DecisionIconKind.PLATFORM, DecisionIconKind.SHIELD -> Icons.Rounded.Shield to palette.textSecondary
+    }
+    Icon(
+        imageVector = icon,
+        contentDescription = decision.sourceBadge,
+        tint = tint,
+        modifier = Modifier.size(17.dp)
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MiniAppDecisionBlock(miniApp: SyncedMiniAppDecision, palette: ArkPalette) {
+    var showCode by remember(miniApp.appId, miniApp.digest) { mutableStateOf(false) }
+    val preview = miniApp.boundedCodePreview
+    Column(
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.subtleFill)
+            .border(0.8.dp, palette.hairline, RoundedCornerShape(12.dp))
+            .padding(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(
+                imageVector = Icons.Rounded.Extension,
+                contentDescription = null,
+                tint = palette.prismViolet,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = miniApp.name.ifBlank { miniApp.appId },
+                fontSize = 12.5.sp,
+                fontFamily = ArkSansFamily,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (miniApp.isUpdate) {
+                Text(
+                    text = tr("更新"),
+                    fontSize = 9.5.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.accent,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.accent.copy(alpha = 0.12f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+        if (miniApp.description.isNotBlank()) {
+            Text(
+                text = miniApp.description,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                fontFamily = ArkSansFamily,
+                color = palette.textSecondary,
+                maxLines = 4,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+        }
+        if (miniApp.digest.isNotBlank()) {
+            Text(
+                text = "${tr("摘要")} · ${miniApp.shortDigest}",
+                fontSize = 10.5.sp,
+                fontFamily = ArkMonoFamily,
+                color = palette.textTertiary
+            )
+        }
+        if (miniApp.permissions.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                miniApp.permissions.forEach { permission ->
+                    Text(
+                        text = permission,
+                        fontSize = 10.sp,
+                        fontFamily = ArkMonoFamily,
+                        color = palette.textPrimary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.surface)
+                            .border(0.6.dp, palette.hairline, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
+        if (preview != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable { showCode = !showCode }
+                    .padding(vertical = 2.dp)
+            ) {
+                Text(
+                    text = if (showCode) tr("收起代码预览") else tr("查看代码预览"),
+                    fontSize = 11.sp,
+                    fontFamily = ArkSansFamily,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.accent
+                )
+                Icon(
+                    imageVector = if (showCode) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+            if (showCode) {
+                Text(
+                    text = preview,
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.sp,
+                    fontFamily = ArkMonoFamily,
+                    color = palette.textPrimary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.surface)
+                        .border(0.6.dp, palette.hairline, RoundedCornerShape(8.dp))
+                        .verticalScroll(rememberScrollState())
+                        .padding(8.dp)
+                )
             }
         }
     }

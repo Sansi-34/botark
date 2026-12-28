@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { MobileSyncedRoom, MobileWorkspaceSnapshot } from '@shared/mobileSync'
+import { stripLiveRunsFromMobileSnapshot, type MobileSyncedRoom, type MobileWorkspaceSnapshot } from '@shared/mobileSync'
 import { MobileSnapshotJsonEncoder } from './snapshotJson'
 
 function makeSnapshot(overrides: Partial<MobileWorkspaceSnapshot> = {}): MobileWorkspaceSnapshot {
@@ -294,6 +294,221 @@ describe('MobileSnapshotJsonEncoder', () => {
     const sparse = makeSnapshot({ rooms: sparseRooms })
     expect(encoder.encodeSnapshotEvent(sparse, 7)).toBe(
       JSON.stringify({ type: 'snapshot', snapshot: sparse, snapshotRevision: 7 })
+    )
+  })
+
+  it('matches JSON.stringify byte-for-byte for rooms with branchOrigin and message references', () => {
+    const encoder = new MobileSnapshotJsonEncoder()
+    const branchOrigin = {
+      parentRoomId: 'room_parent',
+      parentMessageId: 'rm_"1"',
+      parentRoomTitle: '发布 "方案" 🚀\nline2',
+      branchedAt: 1_760_000_000_123
+    }
+    const references = [
+      { label: 'spec "v1".md', text: 'Line 1\nLine 2 \\ 中文 🚀' },
+      { label: 'notes.txt', text: 'x'.repeat(2_000) }
+    ]
+    const branchedRoom: MobileSyncedRoom = {
+      id: 'room_branch',
+      title: 'Branch of 发布',
+      mode: 'auto',
+      goal: 'Follow up',
+      isFinal: false,
+      running: false,
+      turnLimit: 8,
+      taskCounts: { open: 0, working: 0, done: 1, failed: 0, total: 1 },
+      members: [
+        { botId: 'bot_q', name: 'Qwen', platformId: 'qwen', role: 'member', state: 'done' },
+        { botId: 'bot_g', name: 'Gemini', platformId: 'gemini', role: 'member', state: 'idle' }
+      ],
+      tasks: [],
+      messages: [{ id: 'rm1', author: 'User', text: 'See attached', createdAt: 1, references }],
+      memory: {
+        coveredCount: 2,
+        foldedCount: 2,
+        decisions: ['[Qwen] Keep v1'],
+        artifacts: ['spec "v1".md'],
+        notes: 'compact only',
+        updatedAtMs: 2
+      },
+      promptBudget: { preset: 'compact', maxChars: 4_000 },
+      branchOrigin,
+      updatedAtMs: 3
+    }
+    const withTitleOmitted: MobileSyncedRoom = {
+      ...branchedRoom,
+      id: 'room_branch_orphan',
+      memory: undefined,
+      promptBudget: undefined,
+      branchOrigin: { parentRoomId: 'room_gone', parentMessageId: 'rm_9', branchedAt: 42 }
+    }
+    const snap = makeSnapshot({ rooms: [branchedRoom, withTitleOmitted] })
+    // Sanity check that the fast path is actually taken (canonical key order).
+    expect(Object.keys(branchedRoom)).toEqual([
+      'id', 'title', 'mode', 'goal', 'isFinal', 'running', 'turnLimit', 'taskCounts',
+      'members', 'tasks', 'messages', 'memory', 'promptBudget', 'branchOrigin', 'updatedAtMs'
+    ])
+    expect(encoder.encodeSnapshotEvent(snap, 11, ['room-create-v1'])).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: snap, snapshotRevision: 11, capabilities: ['room-create-v1'] })
+    )
+
+    // Re-encoding the same room object reuses cached branchOrigin/message fragments identically.
+    const streamed: MobileWorkspaceSnapshot = {
+      ...snap,
+      updatedAtMs: snap.updatedAtMs + 5,
+      rooms: [{ ...branchedRoom, running: true, speaker: 'Qwen', turn: 1 }, withTitleOmitted]
+    }
+    expect(streamed.rooms?.[0]?.branchOrigin).toBe(branchOrigin)
+    expect(streamed.rooms?.[0]?.messages).toBe(branchedRoom.messages)
+    expect(encoder.encodeSnapshotEvent(streamed, 12)).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: streamed, snapshotRevision: 12 })
+    )
+
+    // Clearing optional fields and replacing branchOrigin stay byte-identical.
+    const cleared: MobileWorkspaceSnapshot = {
+      ...streamed,
+      updatedAtMs: streamed.updatedAtMs + 5,
+      rooms: [
+        {
+          ...branchedRoom,
+          branchOrigin: { ...branchOrigin, parentRoomTitle: 'Renamed "parent"' },
+          messages: [{ id: 'rm1', author: 'User', text: 'See attached', createdAt: 1 }]
+        },
+        { ...withTitleOmitted, branchOrigin: undefined }
+      ]
+    }
+    expect(encoder.encodeSnapshotEvent(cleared, 13)).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: cleared, snapshotRevision: 13 })
+    )
+
+    // Non-canonical branchOrigin position falls back to JSON.stringify safely.
+    const branchFirst = { branchOrigin, ...branchedRoom, id: 'room_branch_first' } as MobileSyncedRoom
+    expect(Object.keys(branchFirst)[0]).toBe('branchOrigin')
+    const oddSnap = makeSnapshot({ rooms: [branchFirst] })
+    expect(encoder.encodeSnapshotEvent(oddSnap, 14)).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: oddSnap, snapshotRevision: 14 })
+    )
+  })
+
+  it('fast-path stays byte-identical to JSON.stringify with activeRuns present across all optional-key combinations', () => {
+    const encoder = new MobileSnapshotJsonEncoder()
+    const activeRuns = [
+      {
+        runId: 'bot:bot_"1"',
+        kind: 'bot' as const,
+        botId: 'bot_"1"',
+        botName: 'Muse "Bot" 🤖\nline',
+        platformId: 'meta-muse' as const,
+        phase: 'streaming' as const,
+        startedAt: 1_760_000_000_000,
+        lastActivityAt: 1_760_000_000_500,
+        stuck: false,
+        lastSummary: 'Streaming reply'
+      },
+      {
+        runId: 'room:room_1',
+        kind: 'room' as const,
+        botName: '协作 "发布"',
+        platformId: 'qwen' as const,
+        roomId: 'room_1',
+        roomTitle: '协作 "发布"',
+        phase: 'waiting_tool' as const,
+        startedAt: 1_760_000_000_100,
+        lastActivityAt: 1_760_000_000_200,
+        stuck: true,
+        lastSummary: 'Waiting on tool: read_file \\ 中文'
+      },
+      {
+        runId: 'dispatch:delegated',
+        kind: 'bot' as const,
+        botId: 'agent_1',
+        botName: 'Delegated',
+        phase: 'connecting' as const,
+        startedAt: 1_760_000_000_300,
+        lastActivityAt: 1_760_000_000_300,
+        stuck: false
+      }
+    ]
+    const decisions = [
+      {
+        id: 'hermes:acc_1:req_1',
+        source: 'hermes' as const,
+        accountId: 'acc_1',
+        platformId: 'hermes' as const,
+        approvalId: 'req_1',
+        title: 'Allow?',
+        createdAt: 10,
+        status: 'pending' as const,
+        options: [{ id: 'allow_once', label: 'Allow once', style: 'primary' as const }]
+      }
+    ]
+
+    // Non-enumerable `toJSON` trap: the slow path (`JSON.stringify({ type, snapshot })`) would invoke it and throw,
+    // proving the canonical fast path actually handled every combination below.
+    const assertFastPathByteIdentical = (
+      snap: MobileWorkspaceSnapshot,
+      revision?: number,
+      caps?: readonly string[]
+    ) => {
+      const expected = JSON.stringify({
+        type: 'snapshot',
+        snapshot: snap,
+        ...(revision !== undefined ? { snapshotRevision: revision } : {}),
+        ...(caps && caps.length > 0 ? { capabilities: caps } : {})
+      })
+      Object.defineProperty(snap, 'toJSON', {
+        enumerable: false,
+        configurable: true,
+        value: () => {
+          throw new Error('slow path taken')
+        }
+      })
+      expect(encoder.encodeSnapshotEvent(snap, revision, caps)).toBe(expected)
+    }
+
+    const base = makeSnapshot()
+    for (const withRooms of [true, false]) {
+      for (const withDecisions of [true, false]) {
+        const snap: MobileWorkspaceSnapshot = {
+          version: 1,
+          updatedAtMs: base.updatedAtMs,
+          hostName: base.hostName,
+          selectedBotId: base.selectedBotId,
+          groups: base.groups,
+          bots: base.bots,
+          accounts: base.accounts,
+          messages: base.messages,
+          approvals: base.approvals,
+          ...(withRooms ? { rooms: base.rooms } : {}),
+          ...(withDecisions ? { decisions } : {}),
+          activeRuns
+        }
+        assertFastPathByteIdentical(snap, 7, ['room-create-v1'])
+      }
+    }
+
+    // Empty list, reused reference across updates, and replaced list.
+    const emptyRuns: MobileWorkspaceSnapshot = { ...base, decisions, activeRuns: [] }
+    assertFastPathByteIdentical(emptyRuns)
+
+    const first: MobileWorkspaceSnapshot = { ...base, decisions, activeRuns }
+    assertFastPathByteIdentical(first, 8)
+    const reused: MobileWorkspaceSnapshot = { ...first, updatedAtMs: first.updatedAtMs + 1 }
+    expect(reused.activeRuns).toBe(first.activeRuns)
+    assertFastPathByteIdentical(reused, 9)
+    const replaced: MobileWorkspaceSnapshot = { ...reused, updatedAtMs: reused.updatedAtMs + 1, activeRuns: activeRuns.slice(0, 1) }
+    assertFastPathByteIdentical(replaced, 10)
+
+    // Stripped snapshot (no activeRuns key) after a live-runs snapshot on the same encoder.
+    const stripped = stripLiveRunsFromMobileSnapshot(replaced)
+    expect('activeRuns' in stripped).toBe(false)
+    assertFastPathByteIdentical(stripped, 11)
+
+    // Non-canonical optional key order (activeRuns before decisions) falls back safely.
+    const misordered = { ...base, activeRuns, decisions } as MobileWorkspaceSnapshot
+    expect(encoder.encodeSnapshotEvent(misordered, 12)).toBe(
+      JSON.stringify({ type: 'snapshot', snapshot: misordered, snapshotRevision: 12 })
     )
   })
 })

@@ -7,13 +7,18 @@ import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.DecideDecisionApiResponse
 import com.qybaihe.botark.model.DecideDecisionRequest
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.MOBILE_CLIENT_CAPABILITIES
 import com.qybaihe.botark.model.MobileOutboundAttachment
 import com.qybaihe.botark.model.MobileWsEnvelope
 import com.qybaihe.botark.model.PairApiResponse
 import com.qybaihe.botark.model.PairedDesktopInfo
 import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PlatformId
+import com.qybaihe.botark.model.PromptTemplatesApiResponse
 import com.qybaihe.botark.model.SnapshotFetchResult
+import com.qybaihe.botark.model.StopLiveRunApiResponse
+import com.qybaihe.botark.model.SyncedPromptTemplate
+import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.WorkspaceSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -37,7 +42,11 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 
-class DesktopBridgeException(message: String, val unauthorized: Boolean = false) : Exception(message)
+class DesktopBridgeException(
+    message: String,
+    val unauthorized: Boolean = false,
+    val code: String? = null
+) : Exception(message)
 
 @Serializable
 private data class PairRequestBody(
@@ -63,8 +72,16 @@ private data class ApprovalDecisionBody(
 private data class SnapshotApiResponse(
     val ok: Boolean = false,
     val snapshot: WorkspaceSnapshot? = null,
-    val capabilities: List<String>? = null
+    val capabilities: List<String>? = null,
+    val snapshotRevision: Long? = null,
+    val snapshotEpoch: String? = null
 )
+
+@Serializable
+private data class SendConclusionBody(val messageId: String)
+
+@Serializable
+private data class WsHelloFrame(val type: String, val capabilities: List<String>)
 
 @Serializable
 private data class DesktopCommandResponse(val messageId: String? = null, val message: String? = null)
@@ -80,14 +97,18 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
 
     companion object {
         /**
-         * Advertised to the desktop:
-         * - `orca-platform-v1`: this build can decode Orca bots/accounts/room members.
-         * - `room-create-v1`: this build can create collaboration rooms when the
-         *   desktop echoes the capability back.
-         * - `decisions-v1`: this build renders unified Decision Inbox quick replies
-         *   when the desktop echoes `decisions-v1`; older desktops use legacy approvals.
+         * Advertised to the desktop (HTTP `caps` query and WS `hello`):
+         * - `orca-platform-v1`: decodes Orca bots/accounts/room members.
+         * - `room-create-v1`: creates collaboration rooms when echoed back.
+         * - `decisions-v1` + `secret-input-v1`: unified Decision Inbox quick replies
+         *   and masked DS Bot secret input.
+         * - `extended-platforms-v1`: decodes Qwen/Doubao/Gemini/Today platforms.
+         * - `room-memory-v1`: decodes room `memory` / `promptBudget` / `branchOrigin` / `references`.
+         * - `snapshot-patch-v1`: applies `snapshot_patch` deltas with epoch/revision checks.
+         * - `live-runs-v1`: decodes `activeRuns` and stops live runs via `/live-runs/:runId/stop`.
          */
-        const val CAPS_QUERY = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
+        val CLIENT_CAPABILITIES: List<String> = MOBILE_CLIENT_CAPABILITIES
+        const val CAPS_QUERY = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1,extended-platforms-v1,room-memory-v1,snapshot-patch-v1,live-runs-v1"
         const val WS_PING_INTERVAL_SECONDS = 15L
 
         /** Surface-safe close summary: never includes URLs, tokens, or LAN IPs from exception messages. */
@@ -117,7 +138,10 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         }
     }
 
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+    }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     private val probeClient = OkHttpClient.Builder()
@@ -172,8 +196,13 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
     internal fun webSocketUrl(desktop: PairedDesktopInfo): String =
         "ws://${desktop.activeHost}:${desktop.port}/api/mobile/v1/ws?token=${desktop.deviceToken}&$CAPS_QUERY"
 
+    // `?caps=` is required on POST /rooms too: the desktop filters the 201 room echo
+    // (extended-platform member platformIds, memory, promptBudget) by advertised caps.
     internal fun createRoomUrl(desktop: PairedDesktopInfo): String =
-        "http://${desktop.activeHost}:${desktop.port}/api/mobile/v1/rooms"
+        "http://${desktop.activeHost}:${desktop.port}/api/mobile/v1/rooms?$CAPS_QUERY"
+
+    internal fun helloFrame(): String =
+        json.encodeToString(WsHelloFrame(type = "hello", capabilities = CLIENT_CAPABILITIES))
 
     internal fun decisionUrl(desktop: PairedDesktopInfo, decisionId: String): String =
         HttpUrl.Builder()
@@ -183,6 +212,55 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             .addPathSegments("api/mobile/v1/decisions")
             .addPathSegment(decisionId)
             .addPathSegment("decide")
+            .build()
+            .toString()
+
+    internal fun stopLiveRunUrl(desktop: PairedDesktopInfo, runId: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/live-runs")
+            .addPathSegment(runId)
+            .addPathSegment("stop")
+            .build()
+            .toString()
+
+    internal fun promptTemplatesUrl(desktop: PairedDesktopInfo): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/prompt-templates")
+            .build()
+            .toString()
+
+    // `?caps=` is required on /export: the desktop derives `allowedPlatforms` from the
+    // per-request caps (or X-Botark-Capabilities) and 404s Orca / Qwen / Doubao /
+    // Today / Gemini bots when the client does not advertise those platforms.
+    internal fun exportBotUrl(desktop: PairedDesktopInfo, botId: String, format: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/bots")
+            .addPathSegment(botId)
+            .addPathSegment("export")
+            .addQueryParameter("format", format)
+            .addQueryParameter("caps", CLIENT_CAPABILITIES.joinToString(","))
+            .build()
+            .toString()
+
+    internal fun exportRoomUrl(desktop: PairedDesktopInfo, roomId: String, format: String): String =
+        HttpUrl.Builder()
+            .scheme("http")
+            .host(desktop.activeHost)
+            .port(desktop.port)
+            .addPathSegments("api/mobile/v1/rooms")
+            .addPathSegment(roomId)
+            .addPathSegment("export")
+            .addQueryParameter("format", format)
+            .addQueryParameter("caps", CLIENT_CAPABILITIES.joinToString(","))
             .build()
             .toString()
 
@@ -256,7 +334,9 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
             val parsed = json.decodeFromString<SnapshotApiResponse>(raw)
             SnapshotFetchResult(
                 snapshot = parsed.snapshot ?: WorkspaceSnapshot.EMPTY,
-                capabilities = parsed.capabilities.orEmpty()
+                capabilities = parsed.capabilities.orEmpty(),
+                snapshotRevision = parsed.snapshotRevision,
+                snapshotEpoch = parsed.snapshotEpoch
             )
         }
     }
@@ -300,6 +380,15 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
 
     suspend fun stopRoom(desktop: PairedDesktopInfo, roomId: String) {
         postCommand(desktop, "rooms", roomId, "stop", failure = tr("停止协作失败"))
+    }
+
+    /** Sends an assistant reply from a branched room back to its parent room as a conclusion. */
+    suspend fun sendConclusion(desktop: PairedDesktopInfo, roomId: String, messageId: String) {
+        val body = json.encodeToString(SendConclusionBody(messageId = messageId))
+        postCommand(
+            desktop, "rooms", roomId, "send-conclusion",
+            failure = tr("发送结论到主群失败"), body = body.toRequestBody(jsonMedia)
+        )
     }
 
     suspend fun createRoom(
@@ -365,6 +454,87 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         }
     }
 
+    /** Stops an active bot or room run (`POST /api/mobile/v1/live-runs/:runId/stop`, empty body). */
+    suspend fun stopLiveRun(desktop: PairedDesktopInfo, runId: String): StopLiveRunApiResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(stopLiveRunUrl(desktop, runId))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .post(ByteArray(0).toRequestBody())
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<StopLiveRunApiResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (resp.code == 404 || payload?.code == "run_not_found") {
+                // Desktop sends an English-only "Live run not found"; keep the UI localized.
+                throw DesktopBridgeException(
+                    tr("该运行已结束"),
+                    code = payload?.code ?: "run_not_found"
+                )
+            }
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    tr("停止运行失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
+    /** Fetches the desktop prompt template library (`GET /api/mobile/v1/prompt-templates`). */
+    suspend fun fetchPromptTemplates(desktop: PairedDesktopInfo): List<SyncedPromptTemplate> = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(promptTemplatesUrl(desktop))
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<PromptTemplatesApiResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("获取提示词模板失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload.templates
+        }
+    }
+
+    suspend fun exportBot(desktop: PairedDesktopInfo, botId: String, format: String): TranscriptExportApiResponse =
+        fetchTranscriptExport(exportBotUrl(desktop, botId, format), desktop)
+
+    suspend fun exportRoom(desktop: PairedDesktopInfo, roomId: String, format: String): TranscriptExportApiResponse =
+        fetchTranscriptExport(exportRoomUrl(desktop, roomId, format), desktop)
+
+    private suspend fun fetchTranscriptExport(
+        url: String,
+        desktop: PairedDesktopInfo
+    ): TranscriptExportApiResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${desktop.deviceToken}")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.code == 401) throw DesktopBridgeException(tr("授权已失效"), unauthorized = true)
+            val payload = runCatching {
+                json.decodeFromString<TranscriptExportApiResponse>(resp.body?.string().orEmpty())
+            }.getOrNull()
+            if (!resp.isSuccessful || payload == null || !payload.ok) {
+                throw DesktopBridgeException(
+                    payload?.message?.let { tr(it) } ?: tr("导出对话失败（HTTP ${resp.code}）"),
+                    code = payload?.code
+                )
+            }
+            payload
+        }
+    }
+
     private suspend fun postCommand(
         desktop: PairedDesktopInfo,
         vararg path: String,
@@ -406,6 +576,8 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         activeSocket = wsClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (activeSocket === webSocket) {
+                    // Idempotent capability upgrade (caps are also in the query string).
+                    webSocket.send(helloFrame())
                     onOpen()
                 }
             }

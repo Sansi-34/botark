@@ -5,26 +5,46 @@ import com.qybaihe.botark.model.ConnectionStatus
 import com.qybaihe.botark.model.CreateRoomApiResponse
 import com.qybaihe.botark.model.CreateRoomRequest
 import com.qybaihe.botark.model.DecideDecisionApiResponse
+import com.qybaihe.botark.model.DecisionIconKind
 import com.qybaihe.botark.model.DecisionRequestTracker
 import com.qybaihe.botark.model.DirectHermesCredential
+import com.qybaihe.botark.model.iconKind
 import com.qybaihe.botark.model.MOBILE_CAP_DECISIONS
+import com.qybaihe.botark.model.MOBILE_CAP_LIVE_RUNS
 import com.qybaihe.botark.model.MOBILE_CAP_ROOM_CREATE
+import com.qybaihe.botark.model.MOBILE_CLIENT_CAPABILITIES
 import com.qybaihe.botark.model.MobileWsEnvelope
 import com.qybaihe.botark.model.PairApiResponse
 import com.qybaihe.botark.model.PairedDesktopInfo
 import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PlatformId
+import com.qybaihe.botark.model.PromptTemplatesApiResponse
 import com.qybaihe.botark.model.RoomCreateRequestTracker
+import com.qybaihe.botark.model.SnapshotPatchOutcome
+import com.qybaihe.botark.model.SnapshotPatchTracker
+import com.qybaihe.botark.model.StopLiveRunApiResponse
 import com.qybaihe.botark.model.SyncedAccount
 import com.qybaihe.botark.model.SyncedApproval
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedDecision
 import com.qybaihe.botark.model.SyncedDecisionOption
+import com.qybaihe.botark.model.SyncedLiveRun
 import com.qybaihe.botark.model.SyncedMessage
+import com.qybaihe.botark.model.SyncedMiniAppDecision
 import com.qybaihe.botark.model.SyncedRoom
 import com.qybaihe.botark.model.SyncedRoomMember
 import com.qybaihe.botark.model.SyncedRoomMessage
+import com.qybaihe.botark.model.TranscriptExportApiResponse
 import com.qybaihe.botark.model.WorkspaceSnapshot
+import com.qybaihe.botark.model.WorkspaceSnapshotPatch
+import com.qybaihe.botark.model.applySnapshotPatch
+import com.qybaihe.botark.model.formatLiveRunElapsed
+import com.qybaihe.botark.model.liveRunPhaseLabel
+import com.qybaihe.botark.model.liveRunPhaseTone
+import com.qybaihe.botark.model.sanitizeExportFilename
+import com.qybaihe.botark.model.sanitizeLiveRunSummary
+import com.qybaihe.botark.model.snapshotPatchJson
+import com.qybaihe.botark.model.sortLiveRuns
 import com.qybaihe.botark.service.DirectHermesClient
 import com.qybaihe.botark.service.HermesSseParser
 import com.qybaihe.botark.service.SyncCrypto
@@ -305,10 +325,10 @@ class SyncProtocolTest {
 
     @Test
     fun roomEligibilityAndValidationFollowDesktopRules() {
-        // Mirrors desktop supportsCollabRooms: Orca and Today are 1-1 only.
+        // Mirrors desktop supportsCollabRooms: only Today is 1-1 only.
         PlatformId.entries.forEach { platform ->
             assertEquals(
-                platform != PlatformId.ORCA && platform != PlatformId.TODAY,
+                platform != PlatformId.TODAY,
                 platform.supportsCollabRooms
             )
         }
@@ -338,7 +358,7 @@ class SyncProtocolTest {
             desktopCapabilities = setOf(MOBILE_CAP_ROOM_CREATE)
         )
         assertTrue(connectedState.canCreateRooms)
-        assertEquals(listOf("bot_grok", "bot_muse"), connectedState.eligibleRoomBots.map { it.id })
+        assertEquals(listOf("bot_grok", "bot_muse", "bot_orca"), connectedState.eligibleRoomBots.map { it.id })
         assertFalse(connectedState.copy(desktopCapabilities = emptySet()).canCreateRooms)
         assertFalse(
             connectedState.copy(connectionState = BridgeConnectionState.Offline("Mac")).canCreateRooms
@@ -631,6 +651,612 @@ class SyncProtocolTest {
         assertFalse(lockedMeta.canFillOrAllow)
         val readOnlyMeta = decision.secretInput!!.copy(locked = false, readOnly = true)
         assertFalse(readOnlyMeta.canCancel)
+    }
+
+    @Test
+    fun decodesExtendedPlatformsQwenDoubaoGeminiAndTodayCollabRules() {
+        val json = Json { ignoreUnknownKeys = true }
+        val snapshot = json.decodeFromString<WorkspaceSnapshot>(
+            """
+            {
+              "version": 1,
+              "bots": [
+                {"id": "b_qwen", "platformId": "qwen", "name": "Qwen", "activeAccountId": "a_qwen"},
+                {"id": "b_doubao", "platformId": "doubao", "name": "Doubao", "activeAccountId": "a_doubao"},
+                {"id": "b_gem", "platformId": "gemini", "name": "Gemini", "activeAccountId": "a_gem"},
+                {"id": "b_gemw", "platformId": "gemini-web", "name": "Gemini Web", "activeAccountId": "a_gemw"},
+                {"id": "b_today", "platformId": "today", "name": "Today", "activeAccountId": "a_today"},
+                {"id": "b_orca", "platformId": "orca", "name": "Orca", "activeAccountId": "a_orca"}
+              ]
+            }
+            """.trimIndent()
+        )
+        assertEquals(
+            listOf(
+                PlatformId.QWEN, PlatformId.DOUBAO, PlatformId.GEMINI,
+                PlatformId.GEMINI_WEB, PlatformId.TODAY, PlatformId.ORCA
+            ),
+            snapshot.bots.map { it.platformId }
+        )
+        assertEquals("qwen", PlatformId.QWEN.wireId)
+        assertEquals("doubao", PlatformId.DOUBAO.wireId)
+        assertTrue(PlatformId.QWEN.supportsCollabRooms)
+        assertTrue(PlatformId.DOUBAO.supportsCollabRooms)
+        assertTrue(PlatformId.GEMINI.supportsCollabRooms)
+        assertTrue(PlatformId.GEMINI_WEB.supportsCollabRooms)
+        assertFalse(PlatformId.TODAY.supportsCollabRooms)
+        assertTrue(PlatformId.ORCA.supportsCollabRooms)
+        assertEquals("https://chat.qwen.ai", PlatformId.QWEN.defaultHomeUrl)
+        assertEquals("https://www.doubao.com", PlatformId.DOUBAO.defaultHomeUrl)
+        // Extended platforms are desktop-synced; they do not enter the phone-side standalone picker.
+        assertFalse(PlatformId.pickerOrder.contains(PlatformId.QWEN))
+        assertFalse(PlatformId.pickerOrder.contains(PlatformId.DOUBAO))
+    }
+
+    @Test
+    fun quickNewSessionMatchesDesktopAndIosPlatformSupport() {
+        val expected = setOf(
+            PlatformId.META_MUSE, PlatformId.GROK, PlatformId.HERMES, PlatformId.ANTIGRAVITY,
+            PlatformId.QWEN, PlatformId.DOUBAO, PlatformId.GEMINI, PlatformId.GEMINI_WEB
+        )
+        for (platform in PlatformId.entries) {
+            assertEquals(
+                "supportsQuickNewSession mismatch for ${platform.wireId}",
+                platform in expected,
+                platform.supportsQuickNewSession
+            )
+        }
+    }
+
+    @Test
+    fun decodesDecisionWithSourceNameCallerLabelAndMiniApp() {
+        val json = Json { ignoreUnknownKeys = true }
+        // Real desktop wire shape (miniAppDecisionSource.ts): internal decisions carry
+        // a placeholder platformId:"grok" and empty accountId when no bot matched.
+        val raw = """
+            {
+              "id": "miniapp:req_1",
+              "source": "internal",
+              "accountId": "",
+              "platformId": "grok",
+              "title": "Install Weather Card?",
+              "createdAt": 1700000000000,
+              "status": "pending",
+              "callerLabel": "Claude Desktop",
+              "sourceName": "Mini App",
+              "futureUnknownKey": {"nested": [1, 2, 3]},
+              "options": [
+                {"id": "approve", "label": "Approve", "style": "primary"},
+                {"id": "reject", "label": "Reject", "style": "danger"}
+              ],
+              "miniApp": {
+                "appId": "weather-card",
+                "name": "Weather Card",
+                "description": "Shows a 3-day forecast",
+                "digest": "sha256:0123456789abcdef0123",
+                "isUpdate": true,
+                "permissions": ["net:api.weather.example", "storage"],
+                "codePreview": "export default () => 'hi'",
+                "extraField": "ignored"
+              }
+            }
+        """.trimIndent()
+        val decoded = json.decodeFromString<SyncedDecision>(raw)
+        assertEquals("Mini App", decoded.sourceName)
+        assertEquals("Mini App", decoded.sourceBadge)
+        assertEquals("Claude Desktop", decoded.callerLabel)
+        // Placeholder wire platformId decodes as GROK, but must not drive icon or attribution.
+        assertEquals(PlatformId.GROK, decoded.platform)
+        assertEquals(DecisionIconKind.MINI_APP, decoded.iconKind(hasMatchedAccount = false))
+        val app = decoded.miniApp
+        assertNotNull(app)
+        assertEquals("weather-card", app!!.appId)
+        assertEquals("Weather Card", app.name)
+        assertEquals(true, app.isUpdate)
+        assertEquals(listOf("net:api.weather.example", "storage"), app.permissions)
+        assertEquals("sha256:01234…", app.shortDigest)
+        assertEquals("export default () => 'hi'", app.boundedCodePreview)
+
+        // Unmatched internal cards attribute to their source name (never "Grok Bot") and use neutral icons.
+        val emptyState = BotArkUiState(snapshot = WorkspaceSnapshot(decisions = listOf(decoded)))
+        assertFalse(emptyState.hasMatchedBotOrAccount(decoded))
+        assertEquals("Mini App", emptyState.botName(decoded))
+        val peerSync = decoded.copy(id = "peer:1", sourceName = "Peer Sync", miniApp = null)
+        assertEquals(DecisionIconKind.HUB, peerSync.iconKind(hasMatchedAccount = false))
+        assertEquals("Peer Sync", emptyState.botName(peerSync))
+        val dispatch = decoded.copy(id = "disp:1", sourceName = "Dispatch MCP", miniApp = null)
+        assertEquals(DecisionIconKind.HUB, dispatch.iconKind(hasMatchedAccount = false))
+        assertEquals("Dispatch MCP", emptyState.botName(dispatch))
+        val vault = decoded.copy(id = "vault:1", sourceName = "Password Vault", miniApp = null)
+        assertEquals(DecisionIconKind.VAULT_KEY, vault.iconKind(hasMatchedAccount = false))
+        assertEquals("Password Vault", emptyState.botName(vault))
+
+        // Missing sourceName falls back to the "BotArk" badge and neutral shield icon.
+        val fallback = json.decodeFromString<SyncedDecision>(
+            """{"id":"d2","source":"internal","accountId":"","platformId":"grok","title":"t"}"""
+        )
+        assertEquals("BotArk", fallback.sourceBadge)
+        assertEquals("BotArk", emptyState.botName(fallback))
+        assertEquals(DecisionIconKind.SHIELD, fallback.iconKind(hasMatchedAccount = false))
+        assertNull(fallback.callerLabel)
+        assertNull(fallback.miniApp)
+
+        // When a real bot/account matched, the platform mark and bot name win.
+        val matchedState = BotArkUiState(
+            snapshot = WorkspaceSnapshot(
+                bots = listOf(SyncedBot("bot_g", PlatformId.GROK, "Grok Researcher", activeAccountId = "acc_g")),
+                accounts = mapOf("acc_g" to SyncedAccount("acc_g", PlatformId.GROK, displayName = "Grok Acc"))
+            )
+        )
+        val matched = fallback.copy(accountId = "acc_g")
+        assertTrue(matchedState.hasMatchedBotOrAccount(matched))
+        assertEquals("Grok Researcher", matchedState.botName(matched))
+        assertEquals(DecisionIconKind.PLATFORM, matched.iconKind(hasMatchedAccount = true))
+        val hermes = fallback.copy(source = "hermes", accountId = "acc_h", platformId = "hermes")
+        assertEquals(DecisionIconKind.PLATFORM, hermes.iconKind(hasMatchedAccount = false))
+        assertEquals("Hermes", emptyState.botName(hermes))
+
+        // Code preview is defensively bounded to 4096 chars.
+        val longPreview = SyncedMiniAppDecision(appId = "x", codePreview = "a".repeat(5000))
+        assertEquals(SyncedMiniAppDecision.MAX_CODE_PREVIEW_CHARS, longPreview.boundedCodePreview?.length)
+    }
+
+    @Test
+    fun roomAssistantReplyExcludesToolRequestsNoticesAndUsers() {
+        assertTrue(SyncedRoomMessage("m1", "Qwen", authorBotId = "b1", text = "Final answer").isAssistantReply)
+        assertFalse(SyncedRoomMessage("m2", "Qwen", authorBotId = "b1", text = "[TOOL] {\"name\":\"read\",\"args\":{}}").isAssistantReply)
+        assertFalse(SyncedRoomMessage("m3", "Qwen", authorBotId = "b1", text = "  [tool] {\"name\":\"x\"}").isAssistantReply)
+        assertFalse(SyncedRoomMessage("m4", "User", text = "hello").isAssistantReply)
+        assertFalse(SyncedRoomMessage("m5", "System", text = "joined", notice = true).isAssistantReply)
+        assertFalse(SyncedRoomMessage("m6", "Tool", text = "output").isAssistantReply)
+        assertFalse(SyncedRoomMessage("m7", "Qwen", authorBotId = "b1", text = "   ").isAssistantReply)
+        // Mentioning [TOOL] mid-message is still a normal assistant reply.
+        assertTrue(SyncedRoomMessage("m8", "Qwen", authorBotId = "b1", text = "Use [TOOL] blocks").isAssistantReply)
+    }
+
+    @Test
+    fun localizesApproveAndRejectDecisionOptionLabels() {
+        val approve = SyncedDecisionOption(id = "approve", label = "Approve")
+        val reject = SyncedDecisionOption(id = "reject", label = "Reject")
+        val custom = SyncedDecisionOption(id = "approve", label = "Publish v2")
+        assertEquals(UiText.tr("批准"), approve.displayLabel)
+        assertEquals(UiText.tr("拒绝"), reject.displayLabel)
+        assertEquals("Publish v2", custom.displayLabel)
+        assertEquals(UiText.tr("拒绝"), SyncedDecisionOption(id = "deny", label = "Deny", decision = "deny").displayLabel)
+        assertEquals(UiText.tr("允许一次"), SyncedDecisionOption(id = "allow_once", label = "Allow once").displayLabel)
+    }
+
+    @Test
+    fun decodesRoomReferencesBranchOriginMemoryAndPromptBudget() {
+        val json = Json { ignoreUnknownKeys = true }
+        val raw = """
+            {
+              "id": "room_branch",
+              "title": "Launch · Branch",
+              "mode": "manual",
+              "turnLimit": 8,
+              "unknownRoomKey": true,
+              "branchOrigin": {
+                "parentRoomId": "room_parent",
+                "parentMessageId": "m_parent_1",
+                "parentRoomTitle": "Launch",
+                "branchedAt": 1735000000000,
+                "extra": "ignored"
+              },
+              "memory": {
+                "coveredCount": 42,
+                "foldedCount": 30,
+                "decisions": ["Ship on Friday"],
+                "artifacts": ["docs/launch.md"],
+                "digest": ["Scope agreed"],
+                "archivedDecisions": ["Earlier idea"],
+                "notes": "Watch QA sign-off",
+                "updatedAtMs": 1735000001000
+              },
+              "promptBudget": {
+                "preset": "custom",
+                "maxChars": 48000,
+                "memoryMaxChars": 4000,
+                "recentWindow": 16,
+                "maxMessageChars": 2000
+              },
+              "messages": [
+                {
+                  "id": "m1",
+                  "author": "Qwen",
+                  "authorBotId": "bot_qwen",
+                  "text": "Here is the summary",
+                  "references": [
+                    {"label": "Spec", "text": "Launch checklist v3"},
+                    {"label": "Ticket", "text": "ARK-42", "unknown": 1}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val room = json.decodeFromString<SyncedRoom>(raw)
+        assertEquals("room_parent", room.branchOrigin?.parentRoomId)
+        assertEquals("m_parent_1", room.branchOrigin?.parentMessageId)
+        assertEquals("Launch", room.branchOrigin?.parentRoomTitle)
+        assertEquals(1735000000000L, room.branchOrigin?.branchedAt)
+        assertEquals(42, room.memory?.coveredCount)
+        assertEquals(listOf("Ship on Friday"), room.memory?.decisions)
+        assertEquals(listOf("docs/launch.md"), room.memory?.artifacts)
+        assertEquals("Watch QA sign-off", room.memory?.notes)
+        assertEquals(false, room.memory?.isEmpty)
+        assertEquals("custom", room.promptBudget?.preset)
+        assertEquals(48000, room.promptBudget?.maxChars)
+        assertEquals(16, room.promptBudget?.recentWindow)
+        val refs = room.messages.first().references
+        assertEquals(2, refs?.size)
+        assertEquals("Spec", refs?.get(0)?.label)
+        assertEquals("Launch checklist v3", refs?.get(0)?.text)
+        assertTrue(room.messages.first().isAssistantReply)
+
+        // Legacy room without the new fields decodes with nulls and empty memory is detected.
+        val legacy = json.decodeFromString<SyncedRoom>("""{"id":"r0","title":"Old"}""")
+        assertNull(legacy.branchOrigin)
+        assertNull(legacy.memory)
+        assertNull(legacy.promptBudget)
+        assertNull(legacy.messages.firstOrNull()?.references)
+    }
+
+    @Test
+    fun applySnapshotPatchAppliesDirtySectionsAndRoomDeltas() {
+        val json = Json { ignoreUnknownKeys = true }
+        val base = WorkspaceSnapshot(
+            updatedAtMs = 10.0,
+            hostName = "Mac",
+            selectedBotId = "bot_a",
+            bots = listOf(SyncedBot("bot_a", PlatformId.QWEN, "Qwen", activeAccountId = "acc_a")),
+            messages = mapOf(
+                "bot_a" to listOf(SyncedMessage("m1", "bot_a", role = "user", text = "hi")),
+                "bot_b" to listOf(SyncedMessage("m2", "bot_b", role = "bot", text = "old"))
+            ),
+            rooms = listOf(
+                SyncedRoom(
+                    id = "room_1",
+                    title = "Parent",
+                    mode = "manual",
+                    turnLimit = 6,
+                    messages = listOf(SyncedRoomMessage("r1", "User", text = "start"))
+                )
+            )
+        )
+        val patch = json.decodeFromString<WorkspaceSnapshotPatch>(
+            """
+            {
+              "epoch": "msync_1",
+              "baseRevision": 3,
+              "revision": 4,
+              "updatedAtMs": 20,
+              "selectedBotId": null,
+              "messages": {
+                "upsert": {"bot_a": [{"id": "m3", "botId": "bot_a", "role": "bot", "text": "hello"}]},
+                "remove": ["bot_b"]
+              },
+              "rooms": {
+                "upsert": [
+                  {
+                    "id": "room_1",
+                    "messages": [
+                      {"id": "r1", "author": "User", "text": "start"},
+                      {"id": "r2", "author": "Qwen", "authorBotId": "bot_a", "text": "done",
+                       "references": [{"label": "Doc", "text": "spec"}]}
+                    ]
+                  },
+                  {
+                    "id": "room_2", "title": "Branch", "mode": "manual", "goal": "", "isFinal": false,
+                    "running": false, "turnLimit": 8,
+                    "taskCounts": {"open": 0, "working": 0, "done": 0, "failed": 0, "total": 0},
+                    "members": [], "tasks": [], "messages": [], "updatedAtMs": 20,
+                    "branchOrigin": {"parentRoomId": "room_1", "parentMessageId": "r2", "parentRoomTitle": "Parent", "branchedAt": 20}
+                  }
+                ],
+                "remove": []
+              },
+              "decisions": [{"id": "d1", "source": "internal", "platformId": "internal", "title": "Approve?"}]
+            }
+            """.trimIndent()
+        )
+        val next = applySnapshotPatch(base, patch)
+        assertEquals(20.0, next.updatedAtMs, 0.0)
+        assertNull(next.selectedBotId)
+        assertEquals("Mac", next.hostName)
+        assertEquals(base.bots, next.bots)
+        assertEquals(listOf("m3"), next.messages["bot_a"]?.map { it.id })
+        assertFalse(next.messages.containsKey("bot_b"))
+        assertEquals(2, next.rooms.size)
+        val room1 = next.rooms.first { it.id == "room_1" }
+        // Partial delta preserved untouched fields (title/mode/turnLimit) and merged references.
+        assertEquals("Parent", room1.title)
+        assertEquals(6, room1.turnLimit)
+        assertEquals(2, room1.messages.size)
+        assertEquals("Doc", room1.messages[1].references?.first()?.label)
+        val room2 = next.rooms.first { it.id == "room_2" }
+        assertEquals("room_1", room2.branchOrigin?.parentRoomId)
+        assertEquals("Parent", room2.branchOrigin?.parentRoomTitle)
+        assertEquals("d1", next.decisions?.first()?.id)
+
+        // Omitted selectedBotId keeps the base selection; partial delta for an unknown room is dropped.
+        val keepSelection = applySnapshotPatch(
+            base,
+            WorkspaceSnapshotPatch(epoch = "e", baseRevision = 1, revision = 2, updatedAtMs = 11.0)
+        )
+        assertEquals("bot_a", keepSelection.selectedBotId)
+        assertEquals(base.rooms, keepSelection.rooms)
+    }
+
+    @Test
+    fun snapshotPatchTrackerEnforcesContinuityAndFallsBackOnMismatch() {
+        val base = WorkspaceSnapshot(
+            updatedAtMs = 1.0,
+            rooms = listOf(SyncedRoom("room_1", "Room", updatedAtMs = 1.0))
+        )
+        val tracker = SnapshotPatchTracker()
+
+        // Before any full snapshot cursor, patches cannot be trusted.
+        val p1 = WorkspaceSnapshotPatch(epoch = "e1", baseRevision = 1, revision = 2, updatedAtMs = 2.0)
+        assertEquals(SnapshotPatchOutcome.NeedsFullSnapshot, tracker.apply(base, p1))
+
+        // Continuous patch after a full snapshot applies and advances the cursor.
+        tracker.onFullSnapshot(revision = 1L, epoch = "e1")
+        val applied = tracker.apply(base, p1)
+        assertTrue(applied is SnapshotPatchOutcome.Applied)
+        val afterP1 = (applied as SnapshotPatchOutcome.Applied).snapshot
+        assertEquals(2.0, afterP1.updatedAtMs, 0.0)
+        assertEquals(2L, tracker.revision)
+        assertEquals("e1", tracker.epoch)
+
+        // Revision gap (base 3 while at 2) -> full snapshot fallback, cursor cleared.
+        val gap = WorkspaceSnapshotPatch(epoch = "e1", baseRevision = 3, revision = 4, updatedAtMs = 4.0)
+        assertEquals(SnapshotPatchOutcome.NeedsFullSnapshot, tracker.apply(afterP1, gap))
+        assertNull(tracker.revision)
+
+        // Epoch mismatch (desktop restarted at same revision) -> fallback.
+        tracker.onFullSnapshot(revision = 2L, epoch = "e1")
+        val wrongEpoch = WorkspaceSnapshotPatch(epoch = "e2", baseRevision = 2, revision = 3, updatedAtMs = 3.0)
+        assertEquals(SnapshotPatchOutcome.NeedsFullSnapshot, tracker.apply(afterP1, wrongEpoch))
+
+        // Non-advancing revision -> fallback.
+        tracker.onFullSnapshot(revision = 2L, epoch = "e1")
+        val stale = WorkspaceSnapshotPatch(epoch = "e1", baseRevision = 2, revision = 2, updatedAtMs = 3.0)
+        assertEquals(SnapshotPatchOutcome.NeedsFullSnapshot, tracker.apply(afterP1, stale))
+
+        // Legacy full frame without epoch: first continuous patch adopts the epoch, later change is caught.
+        tracker.onFullSnapshot(revision = 5L, epoch = null)
+        val adopt = WorkspaceSnapshotPatch(epoch = "e9", baseRevision = 5, revision = 6, updatedAtMs = 6.0)
+        assertTrue(tracker.apply(base, adopt) is SnapshotPatchOutcome.Applied)
+        assertEquals("e9", tracker.epoch)
+        val changedEpoch = WorkspaceSnapshotPatch(epoch = "e10", baseRevision = 6, revision = 7, updatedAtMs = 7.0)
+        assertEquals(SnapshotPatchOutcome.NeedsFullSnapshot, tracker.apply(afterP1, changedEpoch))
+    }
+
+    @Test
+    fun decodesWsSnapshotRevisionAndSnapshotPatchEnvelope() {
+        val json = Json { ignoreUnknownKeys = true }
+        val snapFrame = json.decodeFromString<MobileWsEnvelope>(
+            """{"type":"snapshot","snapshot":{"version":1,"hostName":"Mac"},"snapshotRevision":7,"snapshotEpoch":"msync_abc","capabilities":["decisions-v1"]}"""
+        )
+        assertEquals(7L, snapFrame.snapshotRevision)
+        assertEquals("msync_abc", snapFrame.snapshotEpoch)
+
+        val patchFrame = json.decodeFromString<MobileWsEnvelope>(
+            """{"type":"snapshot_patch","patch":{"epoch":"msync_abc","baseRevision":7,"revision":8,"updatedAtMs":99,"unknownKey":1}}"""
+        )
+        assertEquals("snapshot_patch", patchFrame.type)
+        assertEquals("msync_abc", patchFrame.patch?.epoch)
+        assertEquals(7L, patchFrame.patch?.baseRevision)
+        assertEquals(8L, patchFrame.patch?.revision)
+
+        val legacy = json.decodeFromString<MobileWsEnvelope>("""{"type":"snapshot"}""")
+        assertNull(legacy.snapshotRevision)
+        assertNull(legacy.patch)
+    }
+
+    @Test
+    fun advertisesLiveRunsAlongsideAllEightCapabilities() {
+        assertEquals(8, MOBILE_CLIENT_CAPABILITIES.size)
+        assertTrue(MOBILE_CLIENT_CAPABILITIES.contains(MOBILE_CAP_LIVE_RUNS))
+        assertEquals("live-runs-v1", MOBILE_CLIENT_CAPABILITIES.last())
+        assertTrue(com.qybaihe.botark.service.DesktopBridgeClient.CAPS_QUERY.endsWith(",live-runs-v1"))
+    }
+
+    @Test
+    fun decodesActiveRunsWhenPresentAbsentAndWithUnknownKeys() {
+        val legacy = snapshotPatchJson.decodeFromString<WorkspaceSnapshot>(
+            """{"version":1,"hostName":"Old Mac","bots":[],"rooms":[]}"""
+        )
+        assertNull(legacy.activeRuns)
+
+        val decoded = snapshotPatchJson.decodeFromString<WorkspaceSnapshot>(
+            """
+            {
+              "version": 1,
+              "hostName": "Mac",
+              "futureTopLevel": {"a": 1},
+              "activeRuns": [
+                {
+                  "runId": "bot:bot_1:1",
+                  "kind": "bot",
+                  "botId": "bot_1",
+                  "botName": "Qwen",
+                  "platformId": "qwen",
+                  "phase": "streaming",
+                  "startedAt": 1700000000000,
+                  "lastActivityAt": 1700000005000,
+                  "stuck": false,
+                  "lastSummary": "Streaming reply",
+                  "accountId": "internal-should-be-ignored"
+                },
+                {
+                  "runId": "room:room_1:bot_2:2",
+                  "kind": "room",
+                  "botId": "bot_2",
+                  "botName": "Grok",
+                  "platformId": "future-platform",
+                  "roomId": "room_1",
+                  "roomTitle": "Launch",
+                  "phase": "waiting_approval",
+                  "startedAt": 1700000001000,
+                  "lastActivityAt": 1700000002000,
+                  "stuck": true
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val runs = decoded.activeRuns!!
+        assertEquals(2, runs.size)
+        assertEquals("bot:bot_1:1", runs[0].runId)
+        assertFalse(runs[0].isRoom)
+        assertEquals("Qwen", runs[0].displayName)
+        assertEquals(PlatformId.QWEN, runs[0].platformId)
+        assertEquals("Streaming reply", runs[0].lastSummary)
+        // Unknown future platform coerces to null instead of failing the whole snapshot.
+        assertTrue(runs[1].isRoom)
+        assertNull(runs[1].platformId)
+        assertEquals("Launch", runs[1].displayName)
+        assertTrue(runs[1].stuck)
+        assertNull(runs[1].lastSummary)
+
+        // Room run without roomTitle falls back to botName.
+        val untitled = SyncedLiveRun(
+            runId = "r", kind = "room", botName = "Muse", roomId = "room_1",
+            phase = "queued", startedAt = 1L, lastActivityAt = 1L
+        )
+        assertEquals("Muse", untitled.displayName)
+    }
+
+    @Test
+    fun applySnapshotPatchUpdatesClearsAndPreservesActiveRuns() {
+        val initialRun = SyncedLiveRun(
+            runId = "run_1", kind = "bot", botId = "bot_a", botName = "Qwen",
+            platformId = PlatformId.QWEN, phase = "connecting", startedAt = 100L, lastActivityAt = 100L
+        )
+        val base = WorkspaceSnapshot(hostName = "Mac", activeRuns = listOf(initialRun))
+
+        // Omitted activeRuns keeps the base list.
+        val untouched = applySnapshotPatch(
+            base,
+            WorkspaceSnapshotPatch(epoch = "e", baseRevision = 1, revision = 2, updatedAtMs = 2.0)
+        )
+        assertEquals(listOf(initialRun), untouched.activeRuns)
+
+        // Present activeRuns replaces the list.
+        val updated = applySnapshotPatch(
+            base,
+            snapshotPatchJson.decodeFromString<WorkspaceSnapshotPatch>(
+                """
+                {
+                  "epoch": "e", "baseRevision": 1, "revision": 2, "updatedAtMs": 3,
+                  "activeRuns": [
+                    {"runId": "run_1", "kind": "bot", "botId": "bot_a", "botName": "Qwen", "platformId": "qwen",
+                     "phase": "streaming", "startedAt": 100, "lastActivityAt": 150, "stuck": true, "lastSummary": "Tool: search"},
+                    {"runId": "run_2", "kind": "room", "botId": "bot_b", "botName": "Doubao", "platformId": "doubao",
+                     "roomId": "room_1", "roomTitle": "Spec", "phase": "waiting_tool", "startedAt": 120, "lastActivityAt": 160}
+                  ]
+                }
+                """.trimIndent()
+            )
+        )
+        assertEquals(listOf("run_1", "run_2"), updated.activeRuns?.map { it.runId })
+        assertEquals("streaming", updated.activeRuns?.get(0)?.phase)
+        assertTrue(updated.activeRuns?.get(0)?.stuck == true)
+        assertEquals("Spec", updated.activeRuns?.get(1)?.roomTitle)
+
+        // Empty list clears the section.
+        val cleared = applySnapshotPatch(
+            updated,
+            snapshotPatchJson.decodeFromString<WorkspaceSnapshotPatch>(
+                """{"epoch": "e", "baseRevision": 2, "revision": 3, "updatedAtMs": 4, "activeRuns": []}"""
+            )
+        )
+        assertEquals(emptyList<SyncedLiveRun>(), cleared.activeRuns)
+    }
+
+    @Test
+    fun decodesPromptTemplateExportAndStopRunResponses() {
+        val templates = snapshotPatchJson.decodeFromString<PromptTemplatesApiResponse>(
+            """
+            {
+              "ok": true,
+              "extra": "ignored",
+              "templates": [
+                {
+                  "id": "starter-review",
+                  "title": "Code review",
+                  "description": "Review a diff",
+                  "trigger": "review",
+                  "category": "dev",
+                  "body": "Review {{file}} for {{bot}}{{cursor}}",
+                  "variables": ["file"],
+                  "updatedAt": 1735000000000,
+                  "pinned": true
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        assertTrue(templates.ok)
+        val t = templates.templates.single()
+        assertEquals("starter-review", t.id)
+        assertEquals("review", t.trigger)
+        assertEquals("dev", t.category)
+        assertEquals(listOf("file"), t.variables)
+        assertEquals(1735000000000L, t.updatedAt)
+
+        val export = snapshotPatchJson.decodeFromString<TranscriptExportApiResponse>(
+            """{"ok":true,"format":"md","filename":"Launch.md","mimeType":"text/markdown; charset=utf-8","content":"# Launch","truncated":true,"unknown":1}"""
+        )
+        assertTrue(export.ok)
+        assertEquals("md", export.format)
+        assertEquals("Launch.md", export.filename)
+        assertTrue(export.truncated)
+
+        val stop = snapshotPatchJson.decodeFromString<StopLiveRunApiResponse>("""{"ok":true,"stopped":true}""")
+        assertTrue(stop.ok && stop.stopped)
+        val notFound = snapshotPatchJson.decodeFromString<StopLiveRunApiResponse>("""{"ok":false,"code":"run_not_found"}""")
+        assertFalse(notFound.ok)
+        assertEquals("run_not_found", notFound.code)
+    }
+
+    @Test
+    fun liveRunHelpersSanitizeFormatAndSortWithoutWallClock() {
+        assertNull(sanitizeLiveRunSummary(null))
+        assertNull(sanitizeLiveRunSummary("   \n\t "))
+        assertEquals("Tool: search api", sanitizeLiveRunSummary("  Tool:\n  search\u202e\u0007 api  "))
+        // Truncates on code-point boundaries so emoji are never split into lone surrogates.
+        val capped = sanitizeLiveRunSummary("🙂".repeat(20), maxChars = 5)
+        assertEquals("🙂🙂🙂🙂🙂", capped)
+        assertEquals(10, capped!!.length)
+
+        assertEquals("0:00", formatLiveRunElapsed(1_000L, 500L))
+        assertEquals("0:00", formatLiveRunElapsed(0L, 5_000L))
+        assertEquals("0:07", formatLiveRunElapsed(1_000L, 8_999L))
+        assertEquals("12:34", formatLiveRunElapsed(0L + 1L, 1L + (12 * 60 + 34) * 1000L))
+        assertEquals("1:02:03", formatLiveRunElapsed(1L, 1L + (3600 + 2 * 60 + 3) * 1000L))
+
+        val runs = listOf(
+            SyncedLiveRun("c", "bot", botName = "C", phase = "streaming", startedAt = 10L, lastActivityAt = 10L),
+            SyncedLiveRun("b", "bot", botName = "B", phase = "waiting_approval", startedAt = 50L, lastActivityAt = 50L),
+            SyncedLiveRun("a", "bot", botName = "A", phase = "streaming", startedAt = 99L, lastActivityAt = 99L, stuck = true),
+            SyncedLiveRun("d", "bot", botName = "D", phase = "retrying", startedAt = 5L, lastActivityAt = 5L),
+            SyncedLiveRun("e", "bot", botName = "E", phase = "streaming", startedAt = 10L, lastActivityAt = 10L)
+        )
+        assertEquals(listOf("a", "b", "d", "c", "e"), sortLiveRuns(runs).map { it.runId })
+
+        assertEquals("neutral", liveRunPhaseTone("queued"))
+        assertEquals("online", liveRunPhaseTone("streaming"))
+        assertEquals("attention", liveRunPhaseTone("waiting_approval"))
+        assertEquals("attention", liveRunPhaseTone("retrying"))
+        assertEquals("busy", liveRunPhaseTone("future_phase"))
+        assertTrue(liveRunPhaseLabel("future_phase").isNotBlank())
+
+        assertEquals("Launch.md", sanitizeExportFilename("../../etc/Launch.md", "fallback.md"))
+        assertEquals("notes.json", sanitizeExportFilename("C:\\tmp\\notes.json", "fallback.md"))
+        assertEquals("fallback.md", sanitizeExportFilename("...", "fallback.md"))
+        assertEquals("fallback.md", sanitizeExportFilename(null, "fallback.md"))
     }
 
     private fun jsonError(code: String): DecideDecisionApiResponse =

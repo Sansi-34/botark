@@ -12,6 +12,8 @@ import { ArrowRight, Check, ChevronDown, Clock3, Code2, Inbox, Loader2 } from 'l
 import type { MuseApproval } from '@adapters/types'
 import { adapterRegistry } from '@adapters/registry'
 import { escapeMiniAppDisplayText } from '@shared/miniApps'
+import { AgentAvatar } from '@/avatars/AgentAvatar'
+import { decisionAvatarActivity } from '@/avatars/avatarState'
 import { formatRelativeTime, type WorkspaceApprovalEntry } from '@/components/canvas/canvasView'
 import { useWorkspaceApprovals } from '@/components/canvas/useWorkspaceApprovals'
 import { ArkRelayOrbSvg, ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
@@ -51,6 +53,10 @@ import {
   miniAppDecisionSource,
   miniAppDecisionSourceName
 } from '@/workspace/miniAppDecisionSource'
+import {
+  peerSyncDecisionSource,
+  peerSyncDecisionSourceName
+} from '@/workspace/peerSyncDecisionSource'
 import type { DsBotSecretRequestView, DsBotSecretScopeChoice } from '@shared/ipc'
 import { DsBotSecretCard } from '@/components/dsbot/DsBotSecretCard'
 
@@ -298,6 +304,8 @@ function DsBotDecisionCard({
   const canJump = Boolean(onOpen && item.botId)
 
   const settledOptionId = feedback?.optionId ?? item.resolvedOptionId
+  const bot = useBotStore((s) => (item.botId ? s.bots.find((b) => b.id === item.botId) : undefined))
+  const avatarActivity = decisionAvatarActivity(effectiveStatus, item, settledOptionId)
   const status: DsBotSecretRequestView['status'] =
     effectiveStatus === 'expired'
       ? 'expired'
@@ -325,6 +333,19 @@ function DsBotDecisionCard({
   return (
     <div className="flex flex-col gap-2" data-decision-id={item.id} data-decision-status={effectiveStatus}>
       <div className="flex flex-wrap items-center gap-1.5 px-1">
+        {item.botId && (
+          <AgentAvatar
+            botId={item.botId}
+            name={meta.botName}
+            avatar={bot?.avatar}
+            platformId={bot?.platformId ?? item.platformId}
+            state={avatarActivity.state}
+            gesture={avatarActivity.entryGesture}
+            gestureToken={`${effectiveStatus}:${settledOptionId ?? ''}`}
+            size={22}
+            animate={effectiveStatus === 'pending' || effectiveStatus === 'submitting' || effectiveStatus === 'resolved'}
+          />
+        )}
         <span className="inline-flex items-center rounded-full bg-status-attention/12 px-2 py-0.5 text-[11px] font-medium text-status-attention-ink">
           {sourceBadgeLabel(item.source)}
         </span>
@@ -436,6 +457,7 @@ export const DecisionCard = memo(function DecisionCard({
   row,
   now,
   sourceLabel,
+  focal = false,
   onChoose,
   onSubmitInput,
   onOpen
@@ -443,6 +465,8 @@ export const DecisionCard = memo(function DecisionCard({
   row: ReturnType<typeof buildDecisionInboxRows>[number]
   now: number
   sourceLabel?: string
+  /** True for the lead pending card so its avatar may hold a WebGL focal slot. */
+  focal?: boolean
   onChoose: (item: DecisionItem, optionId: string) => void
   onSubmitInput?: (
     item: DecisionItem,
@@ -455,12 +479,15 @@ export const DecisionCard = memo(function DecisionCard({
   useDesktopLocale()
   const locale = usePrefsStore((s) => s.locale)
   const { item, effectiveStatus, pendingOptionId, feedback, disabled } = row
+  const bot = useBotStore((s) => (item.botId ? s.bots.find((b) => b.id === item.botId) : undefined))
   const elapsed = formatRelativeTime(item.createdAt, now, locale)
   const title = localizeDecisionTitle(item)
   const isSubmitting = effectiveStatus === 'submitting'
   const isResolved = effectiveStatus === 'resolved'
   const isExpired = effectiveStatus === 'expired'
   const canJump = Boolean(onOpen && (item.botId || item.roomId))
+  const settledOptionId = feedback?.optionId ?? item.resolvedOptionId
+  const avatarActivity = decisionAvatarActivity(effectiveStatus, item, settledOptionId)
   const resolvedOptionText =
     feedback?.optionLabel ??
     (feedback?.optionId
@@ -492,24 +519,61 @@ export const DecisionCard = memo(function DecisionCard({
       )}
     >
       <div className="flex items-start gap-2.5">
-        <span
-          className={cn(
-            'mt-0.5 grid size-7 shrink-0 place-items-center rounded-full',
-            isResolved
-              ? 'bg-status-online/12 text-status-online-ink'
-              : isExpired
-                ? 'bg-sunken text-ink-muted'
-                : 'bg-status-attention/12 text-status-attention-ink'
-          )}
-        >
-          {isResolved ? (
-            <Check className="size-4" aria-hidden />
-          ) : isExpired ? (
-            <Clock3 className="size-4" aria-hidden />
-          ) : (
-            <ArkShieldVaultSvg className="size-4" />
-          )}
-        </span>
+        {item.botId ? (
+          <span className="relative mt-0.5 inline-flex shrink-0" data-decision-avatar-state={avatarActivity.state}>
+            <AgentAvatar
+              botId={item.botId}
+              name={sourceLabel ?? bot?.name ?? item.botId}
+              avatar={bot?.avatar}
+              platformId={bot?.platformId ?? item.platformId}
+              state={avatarActivity.state}
+              gesture={avatarActivity.entryGesture}
+              gestureToken={`${effectiveStatus}:${settledOptionId ?? ''}`}
+              size={32}
+              focal={focal && (effectiveStatus === 'pending' || isSubmitting)}
+              focalPriority="decision-card"
+              animate={effectiveStatus === 'pending' || isSubmitting || isResolved}
+              ringClassName="ring-surface"
+            />
+            <span
+              className={cn(
+                'pointer-events-none absolute -top-1 -left-1 grid size-4 place-items-center rounded-full ring-[1.5px] ring-surface',
+                isResolved
+                  ? 'bg-status-online/15 text-status-online-ink'
+                  : isExpired
+                    ? 'bg-sunken text-ink-muted'
+                    : 'bg-status-attention/15 text-status-attention-ink'
+              )}
+            >
+              {isResolved ? (
+                <Check className="size-2.5" aria-hidden />
+              ) : isExpired ? (
+                <Clock3 className="size-2.5" aria-hidden />
+              ) : (
+                <ArkShieldVaultSvg className="size-2.5" />
+              )}
+            </span>
+          </span>
+        ) : (
+          <span
+            className={cn(
+              'mt-0.5 grid size-7 shrink-0 place-items-center rounded-full',
+              isResolved
+                ? 'bg-status-online/12 text-status-online-ink'
+                : isExpired
+                  ? 'bg-sunken text-ink-muted'
+                  : 'bg-status-attention/12 text-status-attention-ink'
+            )}
+          >
+            {isResolved ? (
+              <Check className="size-4" aria-hidden />
+            ) : isExpired ? (
+              <Clock3 className="size-4" aria-hidden />
+            ) : (
+              <ArkShieldVaultSvg className="size-4" />
+            )}
+          </span>
+        )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <span
@@ -627,6 +691,10 @@ export function DecisionInbox({
     () => rows.filter((row) => row.effectiveStatus === 'pending' || row.effectiveStatus === 'submitting').length,
     [rows]
   )
+  const firstPendingId = useMemo(
+    () => rows.find((row) => row.effectiveStatus === 'pending' || row.effectiveStatus === 'submitting')?.item.id,
+    [rows]
+  )
 
   useEffect(() => {
     if (now !== undefined) return
@@ -733,6 +801,7 @@ export function DecisionInbox({
               row={row}
               now={currentNow}
               sourceLabel={sourceName?.(row.item)}
+              focal={row.item.id === firstPendingId}
               onChoose={handleChoose}
               onSubmitInput={onSubmitInput ? handleSubmitInput : undefined}
               onOpen={onOpen}
@@ -770,7 +839,8 @@ const DEFAULT_EXTRA_DECISION_SOURCES: readonly DecisionSource[] = [
   dispatchDecisionSource,
   miniAppDecisionSource,
   credentialDecisionSource,
-  dsBotSecretDecisionSource
+  dsBotSecretDecisionSource,
+  peerSyncDecisionSource
 ]
 
 export function collectWorkspaceDecisionItems(
@@ -882,6 +952,7 @@ export function WorkspaceDecisionInbox({
     const bridge = getBridge()
     const unsubscribeDispatch = bridge?.dispatchMcp?.onDecisionsChanged?.(pull)
     const unsubscribeVault = bridge?.credentialVault?.onDecisionsChanged?.(pull)
+    const unsubscribePeerSync = bridge?.peerSync?.onStateChanged?.(() => pull())
     const unsubscribeSecrets = useDsBotSecretsStore.subscribe((state, prev) => {
       if (state.byAccount !== prev.byAccount) pull()
     })
@@ -890,6 +961,7 @@ export function WorkspaceDecisionInbox({
       clearInterval(timer)
       unsubscribeDispatch?.()
       unsubscribeVault?.()
+      unsubscribePeerSync?.()
       unsubscribeSecrets()
     }
   }, [registry, shouldPullExternal, applyExternalItems])
@@ -939,6 +1011,8 @@ export function WorkspaceDecisionInbox({
       if (credentialLabel) return credentialLabel
       const dispatchLabel = dispatchDecisionSourceName(item)
       if (dispatchLabel) return dispatchLabel
+      const peerSyncLabel = peerSyncDecisionSourceName(item)
+      if (peerSyncLabel) return peerSyncLabel
       if (item.roomId) return rooms.find((room) => room.id === item.roomId)?.title ?? item.roomId
       if (item.botId) return bots.find((bot) => bot.id === item.botId)?.name ?? item.botId
       return undefined

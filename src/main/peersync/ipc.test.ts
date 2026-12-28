@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -63,4 +63,13 @@ it('stays disabled when the OS keychain cannot store the identity', async () => 
   }
   expect(state.running).toBe(false)
   expect(state.disabledReason).toMatch(/keychain|safeStorage|unavailable/i)
+})
+
+it('resolves persisted peer rooms through the probe while the service is not running', async () => {
+  const { isKnownPeerRoom } = await import('./peerRoomProbe')
+  const roomId = 'peer_room_persisted_1'
+  mkdirSync(join(fixture.directory, 'peer-sync', 'rooms'), { recursive: true })
+  writeFileSync(join(fixture.directory, 'peer-sync', 'rooms', `${roomId}.json`), '{}')
+  expect(isKnownPeerRoom(roomId)).toBe(true)
+  expect(isKnownPeerRoom('local_room_1')).toBe(false)
 })

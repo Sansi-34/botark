@@ -548,6 +548,49 @@ describe('LiveRunsPanel & QuotaOverviewStrip rendering and interactions', () => 
     expect(useBotStore.getState().canvasOpen).toBe(false)
   })
 
+  it('shows the compact fleet summary in the Live Runs header and explicit staleness on quota tiles', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(NOW)
+    const targetBot = bot('muse', {
+      name: 'Muse Main',
+      accountIds: ['acct-a', 'acct-b', 'acct-c'],
+      activeAccountId: 'acct-a'
+    })
+    useBotStore.setState({
+      bots: [targetBot],
+      accounts: {
+        'acct-a': account('acct-a', 'meta-muse', { label: 'Muse #1' }),
+        'acct-b': account('acct-b', 'meta-muse', { label: 'Muse #2' }),
+        'acct-c': account('acct-c', 'meta-muse', { label: 'Muse #3' })
+      }
+    })
+    const staleSnap = museSnap(30)
+    staleSnap.stale = true
+    useQuotaSnapshotStore.setState({
+      muse: { 'acct-a': museSnap(10), 'acct-b': museSnap(95), 'acct-c': staleSnap },
+      loadedAt: { 'acct-a': NOW, 'acct-b': NOW, 'acct-c': NOW },
+      // A failed refresh after a prior successful load turns the retained snapshot stale.
+      failures: { 'acct-a': 1 }
+    })
+
+    await act(async () => {
+      root.render(createElement('div', null, createElement(LiveRunsPanel), createElement(QuotaOverviewStrip)))
+    })
+
+    const headerSummary = findByAttr(container, 'data-testid', 'live-runs-quota-summary')
+    expect(headerSummary.textContent).toBe('0/3 accounts healthy · Muse #2 resets in 1h 0m')
+    expect(findByAttr(container, 'data-testid', 'quota-fleet-summary').textContent).toBe(
+      '0/3 accounts healthy · Muse #2 resets in 1h 0m'
+    )
+    const tileA = findByAttr(container, 'data-testid', 'quota-tile-acct-a')
+    expect(tileA.attributes['data-stale']).toBe('true')
+    expect(tileA.textContent).toContain('Last known')
+    const tileC = findByAttr(container, 'data-testid', 'quota-tile-acct-c')
+    expect(tileC.attributes['data-stale']).toBe('true')
+    expect(tileC.textContent).toContain('Last known')
+    expect(findByAttr(container, 'data-testid', 'quota-tile-acct-b').attributes['data-stale']).toBeUndefined()
+  })
+
   it('switches to the recommended account on click and refreshes quota over the bridge', async () => {
     const refreshQuota = vi.fn(async (_id: string) => museSnap(20))
     const agyRpc = vi.fn(async () => ({

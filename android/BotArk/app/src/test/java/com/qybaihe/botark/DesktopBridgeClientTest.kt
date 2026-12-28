@@ -24,10 +24,31 @@ import org.junit.Test
 
 class DesktopBridgeClientTest {
     @Test
-    fun advertisesOrcaPlatformAndRoomCreateCapabilities() {
-        // The desktop only syncs Orca entries and advertises room creation / decisions / secret input to capable clients.
-        val expectedCaps = "caps=orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
+    fun advertisesAllEightCapabilitiesInQueryAndWsHello() {
+        // The desktop gates Orca, room creation, decisions, secret input, extended
+        // platforms, room memory, snapshot patches, and live runs on these flags.
+        val expectedFlags = listOf(
+            "orca-platform-v1",
+            "room-create-v1",
+            "decisions-v1",
+            "secret-input-v1",
+            "extended-platforms-v1",
+            "room-memory-v1",
+            "snapshot-patch-v1",
+            "live-runs-v1"
+        )
+        val expectedCaps = "caps=" + expectedFlags.joinToString(",")
         assertEquals(expectedCaps, DesktopBridgeClient.CAPS_QUERY)
+        assertEquals(expectedFlags, DesktopBridgeClient.CLIENT_CAPABILITIES)
+        assertEquals(8, DesktopBridgeClient.CLIENT_CAPABILITIES.size)
+
+        val hello = Json.parseToJsonElement(bridgeResponding { 200 }.helloFrame()) as JsonObject
+        assertEquals(JsonPrimitive("hello"), hello["type"])
+        assertEquals(
+            JsonArray(expectedFlags.map { JsonPrimitive(it) }),
+            hello["capabilities"]
+        )
+
         val bridge = bridgeResponding { 200 }
         assertEquals(
             "http://127.0.0.1:19472/api/mobile/v1/pair?$expectedCaps",
@@ -42,7 +63,7 @@ class DesktopBridgeClientTest {
             bridge.webSocketUrl(desktop)
         )
         assertEquals(
-            "http://127.0.0.1:19472/api/mobile/v1/rooms",
+            "http://127.0.0.1:19472/api/mobile/v1/rooms?$expectedCaps",
             bridge.createRoomUrl(desktop)
         )
         assertEquals(
@@ -164,6 +185,12 @@ class DesktopBridgeClientTest {
         val sent = commands.last()
         assertEquals("POST", sent.method)
         assertEquals("Bearer test-token", sent.header("Authorization"))
+        // The 201 room echo is filtered by advertised caps; without ?caps= the desktop
+        // strips extended-platform member platformIds and memory/promptBudget.
+        assertEquals(
+            "orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1,extended-platforms-v1,room-memory-v1,snapshot-patch-v1,live-runs-v1",
+            sent.url.queryParameter("caps")
+        )
         assertEquals(
             JsonObject(
                 mapOf(
@@ -269,6 +296,174 @@ class DesktopBridgeClientTest {
         val unauthorizedBridge = bridgeResponding(status = { 401 })
         val unauthorized = assertThrows(DesktopBridgeException::class.java) {
             runBlocking { unauthorizedBridge.decideDecision(desktop, "d1", "allow_once", "and_decide_3") }
+        }
+        assertTrue(unauthorized.unauthorized)
+    }
+
+    @Test
+    fun postsSendConclusionToParentRoomWithMessageIdBody() {
+        val path = "/api/mobile/v1/rooms/room%2Fbranch%201/send-conclusion"
+        val okBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == path) 200 else 404 },
+            responseBody = { """{"ok":true,"messageId":"parent_msg_1"}""" }
+        )
+        runBlocking {
+            okBridge.sendConclusion(desktop, "room/branch 1", "msg_assistant_42")
+        }
+        val sent = commands.last()
+        assertEquals("POST", sent.method)
+        assertEquals(path, sent.url.encodedPath)
+        assertEquals("Bearer test-token", sent.header("Authorization"))
+        assertEquals(
+            JsonObject(mapOf("messageId" to JsonPrimitive("msg_assistant_42"))),
+            Json.parseToJsonElement(bodyOf(sent))
+        )
+
+        val failingBridge = bridgeResponding(
+            status = { 404 },
+            responseBody = { """{"ok":false,"code":"parent_missing","message":"Parent room not found"}""" }
+        )
+        val error = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { failingBridge.sendConclusion(desktop, "room_1", "msg_1") }
+        }
+        assertTrue(error.message.orEmpty().isNotBlank())
+
+        val unauthorizedBridge = bridgeResponding(status = { 401 })
+        val unauthorized = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { unauthorizedBridge.sendConclusion(desktop, "room_1", "msg_1") }
+        }
+        assertTrue(unauthorized.unauthorized)
+    }
+
+    @Test
+    fun stopLiveRunPostsEmptyBodyToEncodedRouteAndMapsNotFound() {
+        // OkHttp leaves ':' literal inside a path segment and encodes '/' as %2F.
+        val path = "/api/mobile/v1/live-runs/bot:bot%2F1:42/stop"
+        val okBridge = bridgeResponding(
+            status = { if (it.url.encodedPath == path) 200 else 404 },
+            responseBody = { """{"ok":true,"stopped":true}""" }
+        )
+        val response = runBlocking { okBridge.stopLiveRun(desktop, "bot:bot/1:42") }
+        assertTrue(response.ok)
+        assertTrue(response.stopped)
+        val sent = commands.last()
+        assertEquals("POST", sent.method)
+        assertEquals(path, sent.url.encodedPath)
+        assertEquals("Bearer test-token", sent.header("Authorization"))
+        assertTrue(bodyOf(sent).isEmpty())
+
+        val notStoppedBridge = bridgeResponding(
+            status = { 200 },
+            responseBody = { """{"ok":true,"stopped":false}""" }
+        )
+        assertEquals(false, runBlocking { notStoppedBridge.stopLiveRun(desktop, "run_1") }.stopped)
+
+        val missingBridge = bridgeResponding(
+            status = { 404 },
+            responseBody = { """{"ok":false,"code":"run_not_found","message":"Live run not found"}""" }
+        )
+        val missing = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { missingBridge.stopLiveRun(desktop, "run_gone") }
+        }
+        assertEquals("run_not_found", missing.code)
+        assertEquals(UiText.tr("该运行已结束"), missing.message)
+        assertTrue(!missing.unauthorized)
+
+        val unauthorizedBridge = bridgeResponding(status = { 401 })
+        val unauthorized = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { unauthorizedBridge.stopLiveRun(desktop, "run_1") }
+        }
+        assertTrue(unauthorized.unauthorized)
+    }
+
+    @Test
+    fun fetchesPromptTemplatesFromBearerRoute() {
+        val bridge = bridgeResponding(
+            status = { if (it.url.encodedPath == "/api/mobile/v1/prompt-templates") 200 else 404 },
+            responseBody = {
+                """
+                {
+                  "ok": true,
+                  "templates": [
+                    {"id": "t1", "title": "Review", "trigger": "review", "body": "Check {{file}}", "variables": ["file"], "updatedAt": 1700000000000},
+                    {"id": "t2", "title": "翻译", "description": "Translate", "category": "writing", "body": "请翻译 {{clipboard}}", "variables": [], "updatedAt": 1700000001000}
+                  ]
+                }
+                """.trimIndent()
+            }
+        )
+        val templates = runBlocking { bridge.fetchPromptTemplates(desktop) }
+        assertEquals(listOf("t1", "t2"), templates.map { it.id })
+        assertEquals(listOf("file"), templates[0].variables)
+        assertEquals("writing", templates[1].category)
+        val sent = commands.last()
+        assertEquals("GET", sent.method)
+        assertEquals("/api/mobile/v1/prompt-templates", sent.url.encodedPath)
+        assertEquals("Bearer test-token", sent.header("Authorization"))
+
+        val failing = bridgeResponding(status = { 503 }, responseBody = { """{"ok":false}""" })
+        val error = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { failing.fetchPromptTemplates(desktop) }
+        }
+        assertTrue(error.message.orEmpty().contains("HTTP 503"))
+
+        val unauthorized = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).fetchPromptTemplates(desktop) }
+        }
+        assertTrue(unauthorized.unauthorized)
+    }
+
+    @Test
+    fun exportsBotAndRoomTranscriptsWithFormatAndCapsQuery() {
+        val expectedCaps = DesktopBridgeClient.CLIENT_CAPABILITIES.joinToString(",")
+        // OkHttp percent-encodes ',' as %2C; Node's URLSearchParams decodes it back before splitting.
+        val encodedCaps = expectedCaps.replace(",", "%2C")
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/bots/bot%2Fone/export?format=md&caps=$encodedCaps",
+            bridgeResponding { 200 }.exportBotUrl(desktop, "bot/one", "md")
+        )
+        assertEquals(
+            "http://127.0.0.1:19472/api/mobile/v1/rooms/room_1/export?format=json&caps=$encodedCaps",
+            bridgeResponding { 200 }.exportRoomUrl(desktop, "room_1", "json")
+        )
+        val bridge = bridgeResponding(
+            status = { 200 },
+            responseBody = { req ->
+                val fmt = req.url.queryParameter("format")
+                """{"ok":true,"format":"$fmt","filename":"chat.$fmt","mimeType":"text/markdown","content":"# Hi","truncated":false}"""
+            }
+        )
+        val botMd = runBlocking { bridge.exportBot(desktop, "bot/one", "md") }
+        assertEquals("md", botMd.format)
+        assertEquals("chat.md", botMd.filename)
+        assertEquals("# Hi", botMd.content)
+        assertEquals(false, botMd.truncated)
+        val botReq = commands.last()
+        assertEquals("GET", botReq.method)
+        assertEquals("/api/mobile/v1/bots/bot%2Fone/export", botReq.url.encodedPath)
+        assertEquals("md", botReq.url.queryParameter("format"))
+        // Without all 8 caps flags the desktop strips Orca/Qwen/Doubao/Today/Gemini and 404s.
+        assertEquals(expectedCaps, botReq.url.queryParameter("caps"))
+        assertTrue(botReq.url.queryParameter("caps").orEmpty().contains("live-runs-v1"))
+        assertEquals("Bearer test-token", botReq.header("Authorization"))
+
+        val roomJson = runBlocking { bridge.exportRoom(desktop, "room 2", "json") }
+        assertEquals("json", roomJson.format)
+        val roomReq = commands.last()
+        assertEquals("GET", roomReq.method)
+        assertEquals("/api/mobile/v1/rooms/room%202/export", roomReq.url.encodedPath)
+        assertEquals("json", roomReq.url.queryParameter("format"))
+        assertEquals(expectedCaps, roomReq.url.queryParameter("caps"))
+        assertEquals("Bearer test-token", roomReq.header("Authorization"))
+
+        val failing = bridgeResponding(status = { 404 }, responseBody = { """{"ok":false,"code":"not_found"}""" })
+        val error = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { failing.exportBot(desktop, "missing", "md") }
+        }
+        assertEquals("not_found", error.code)
+
+        val unauthorized = assertThrows(DesktopBridgeException::class.java) {
+            runBlocking { bridgeResponding(status = { 401 }).exportRoom(desktop, "room_1", "md") }
         }
         assertTrue(unauthorized.unauthorized)
     }

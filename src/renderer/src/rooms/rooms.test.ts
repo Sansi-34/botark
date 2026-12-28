@@ -980,8 +980,9 @@ it('gives Hark a plain assistant frame plus the hardened workspace portal instea
 })
 
 
-it('gates Orca bots out of collaboration rooms so Home chats never receive room prompts', () => {
-  expect(supportsCollabRooms('orca')).toBe(false)
+it('lets Orca bots join collaboration rooms via their dedicated chat (Today stays excluded)', async () => {
+  expect(supportsCollabRooms('orca')).toBe(true)
+  expect(supportsCollabRooms('today')).toBe(false)
   expect(supportsCollabRooms('meta-muse')).toBe(true)
   fixture('manual', async () => '')
   useBotStore.setState((s) => ({
@@ -996,13 +997,13 @@ it('gates Orca bots out of collaboration rooms so Home chats never receive room 
       } as Bot
     ],
     accounts: {
+      ...s.accounts,
       'acc-orca': { id: 'acc-orca', platformId: 'orca', displayName: 'Orcy', handle: 'Orcy @ local', status: 'online' }
     }
   }))
   const res = addMemberToRoom('room', 'orca-bot')
-  expect(res.ok).toBe(false)
-  expect(res.error).toContain('Orca')
-  expect(useRooms.getState().rooms[0]?.members.some((m) => m.botId === 'orca-bot')).toBe(false)
+  expect(res.ok).toBe(true)
+  expect(useRooms.getState().rooms[0]?.members.some((m) => m.botId === 'orca-bot')).toBe(true)
 })
 
 

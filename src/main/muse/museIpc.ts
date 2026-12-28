@@ -165,6 +165,16 @@ export function registerMuseIpc(): void {
     return managerFor(event).getQuota(accountId)
   })
 
+  ipcMain.handle(MUSE_CHANNELS.getBackgroundOnline, async (event, accountId: unknown) => {
+    if (typeof accountId !== 'string') throw new TypeError('Invalid accountId')
+    return managerFor(event).getBackgroundOnline(accountId)
+  })
+
+  ipcMain.handle(MUSE_CHANNELS.setBackgroundOnline, async (event, accountId: unknown, enabled: unknown) => {
+    if (typeof accountId !== 'string' || typeof enabled !== 'boolean') throw new TypeError('Invalid arguments')
+    return managerFor(event).setBackgroundOnline(accountId, enabled)
+  })
+
   ipcMain.handle(MUSE_CHANNELS.refreshQuota, async (event, accountId: unknown) => {
     if (typeof accountId !== 'string') throw new TypeError('Invalid accountId')
     return managerFor(event).refreshQuota(accountId)

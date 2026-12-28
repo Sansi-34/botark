@@ -3,6 +3,7 @@ import { Archive, ArchiveRestore, ArrowUp, ChevronRight, Volume2, VolumeX } from
 import type { PeerRoomView as PeerRoom } from '@shared/peerSync'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { TranscriptExportMenu } from '@/components/chat/TranscriptExportMenu'
+import { usePromptSlashMenu } from '@/components/chat/PromptSlashMenu'
 import { ArkDrawerToggleSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
@@ -19,6 +20,7 @@ import { usePeerRoomPrefs } from './peerRoomPrefs'
 import { markPeerRoomReadIfViewing } from './peerRoomRead'
 import { useBotStore } from '@/store/botStore'
 import { RoomAvatarCluster } from '@/rooms/RoomAvatarCluster'
+import { PeerShareProjectFiles } from '@/projects/PeerShareProjectFiles'
 
 /** Human PeerSync room. Remote text stays in this view and never enters a collaboration room. */
 export function PeerRoomView({ roomId }: { roomId?: string }) {
@@ -118,6 +120,9 @@ function RoomConversation({ room }: { room: PeerRoom }) {
     resize()
   }, [body, resize])
 
+  // Same "/" prompt-template menu as chats and collaboration rooms; the room id scopes the draft.
+  const prompts = usePromptSlashMenu(textareaRef, body, setBody, resize, room.title || room.roomId, !open, room.roomId)
+
   useEffect(() => {
     const markVisible = () => markPeerRoomReadIfViewing(room.roomId, lastAt ?? Date.now())
     markVisible()
@@ -163,6 +168,7 @@ function RoomConversation({ room }: { room: PeerRoom }) {
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (prompts.handleKey(event)) return
     if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
     event.preventDefault()
     submit()
@@ -309,6 +315,7 @@ function RoomConversation({ room }: { room: PeerRoom }) {
 
       <div className="shrink-0 px-6 pt-2 pb-5">
         <div className="relative mx-auto max-w-[820px] px-2">
+          {prompts.menu}
           <div
             className={cn(
               'border border-line-strong bg-surface p-[7px] shadow-card transition-[border-color,box-shadow] duration-200',
@@ -317,11 +324,23 @@ function RoomConversation({ room }: { room: PeerRoom }) {
             )}
           >
             <div className="flex items-end gap-0.5">
+              {prompts.button}
+              <PeerShareProjectFiles
+                disabled={!open}
+                onInsert={(text) => {
+                  setBody((current) => [current, text].filter(Boolean).join('\n\n'))
+                  requestAnimationFrame(() => textareaRef.current?.focus())
+                }}
+              />
               <textarea
+                {...prompts.textareaProps}
                 ref={textareaRef}
                 value={body}
                 rows={1}
-                onChange={(event) => setBody(event.target.value)}
+                onChange={(event) => {
+                  prompts.sync(event.currentTarget)
+                  setBody(event.target.value)
+                }}
                 onKeyDown={onKeyDown}
                 disabled={!open}
                 placeholder={tr('Message')}

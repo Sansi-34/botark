@@ -332,6 +332,9 @@ export class MockBrowserWindow extends EventEmitter {
   readonly webContents: MockWebContents
   destroyed = false
   visible = true
+  title = ''
+  alwaysOnTop = false
+  loadedFiles: string[] = []
   readonly contentView = {
     children: [] as unknown[],
     addChildView: (v: unknown) => {
@@ -355,6 +358,25 @@ export class MockBrowserWindow extends EventEmitter {
 
   isDestroyed(): boolean {
     return this.destroyed
+  }
+
+  isVisible(): boolean {
+    return this.visible && !this.destroyed
+  }
+
+  setAlwaysOnTop(flag: boolean): void {
+    this.alwaysOnTop = flag
+  }
+
+  setTitle(title: string): void {
+    this.title = title
+  }
+
+  async loadFile(path: string): Promise<void> {
+    if (this.isDestroyed()) return
+    this.loadedFiles.push(path)
+    this.webContents.currentUrl = `file://${path}`
+    this.webContents.emit('did-finish-load')
   }
 
   show(): void {
@@ -547,8 +569,23 @@ class ElectronHarness {
     return {
       workspace: {
         manage: (scope: string, req: unknown) => this.invokeIpc('botark:workspace', scope, req),
-        run: (scope: string, tool: string, args: Record<string, unknown>, recipient: string) =>
-          this.invokeIpc('botark:workspace', scope, { op: 'run', tool, args, recipient })
+        run: (
+          scope: string,
+          tool: string,
+          args: Record<string, unknown>,
+          recipient: string,
+          caller?: { botId?: string; accountId?: string; external?: boolean }
+        ) =>
+          this.invokeIpc('botark:workspace', scope, {
+            op: 'run',
+            tool,
+            args,
+            recipient,
+            ...(caller ? { caller } : {})
+          }),
+        respondRulePrompt: (response: unknown) =>
+          this.invokeIpc('botark:workspace:rule-prompt:respond', response),
+        onRulePrompt: subChannel('botark:workspace:rule-prompt')
       },
       grok: {
         openLogin: (req: unknown) => this.invokeIpc('bothub:grok:open-login', req),
@@ -612,6 +649,14 @@ class ElectronHarness {
       outbox: {
         request: (req: unknown) => this.invokeIpc('botark:outbox', req),
         onChanged: subChannel('botark:outbox:changed')
+      },
+      promptTemplates: {
+        request: (req: unknown) => this.invokeIpc('botark:prompt-templates', req),
+        onChanged: subChannel('botark:prompt-templates:changed')
+      },
+      sidebarVisibility: {
+        request: (req: unknown) => this.invokeIpc('botark:sidebar-visibility', req),
+        onChanged: subChannel('botark:sidebar-visibility:changed')
       },
       cue: {
         openLogin: (req: unknown) => this.invokeIpc('bothub:cue:open-login', req),

@@ -183,6 +183,10 @@ describe('Issue #249 E2E: configurable room prompt budgets & round-limit continu
       room.id,
       '[DECISION] 早期人类决策：所有群聊默认注入预算保持 2,200 字符，存储容量提升到 32,000。\n[CONSTRAINT] 必须保持移动端快照字节一致性。\n@Grok start'
     )
+    // Default relay loop-prevention caps pause long autonomous chains; continue to finish the full run.
+    while (useRooms.getState().roundLimitPauses[room.id]) {
+      await continueRoom(room.id)
+    }
     // Fold additional human decisions so stored memory exceeds 4k chars of human rules alone.
     for (let i = 1; i <= 12; i++) {
       useRooms.setState((s) => ({
@@ -284,14 +288,14 @@ describe('Issue #249 E2E: configurable room prompt budgets & round-limit continu
       const pair = parsePairingUri(started.pairUri!)!
       const base = `http://127.0.0.1:${started.port}`
 
-      const pairRes = await fetch(`${base}/api/mobile/v1/pair?caps=orca-platform-v1,room-create-v1,snapshot-patch-v1`, {
+      const pairRes = await fetch(`${base}/api/mobile/v1/pair?caps=orca-platform-v1,extended-platforms-v1,room-create-v1,room-memory-v1,snapshot-patch-v1`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pairToken: pair.token, deviceName: 'Budget Phone', deviceModel: 'iPhone' })
       })
       const paired = (await pairRes.json()) as { deviceToken: string }
 
-      const ws = new WebSocket(`ws://127.0.0.1:${started.port}/api/mobile/v1/ws?token=${encodeURIComponent(paired.deviceToken)}&caps=orca-platform-v1,room-create-v1,snapshot-patch-v1`)
+      const ws = new WebSocket(`ws://127.0.0.1:${started.port}/api/mobile/v1/ws?token=${encodeURIComponent(paired.deviceToken)}&caps=orca-platform-v1,extended-platforms-v1,room-create-v1,room-memory-v1,snapshot-patch-v1`)
       let phoneSnapshot: MobileWorkspaceSnapshot | undefined
       const listeners: Array<() => void> = []
       ws.on('message', (raw) => {

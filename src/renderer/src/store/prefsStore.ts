@@ -8,8 +8,11 @@ export type Locale = DisplayLocale
 interface PrefsState {
   theme: ThemePref
   locale: Locale
+  /** Show Bloub animated agent avatars; when false, surfaces fall back to static platform icons. */
+  animatedAvatars: boolean
   setTheme: (theme: ThemePref) => void
   setLocale: (locale: Locale) => void
+  setAnimatedAvatars: (animatedAvatars: boolean) => void
 }
 
 /** Match the first supported system language; keep English as the fallback. */
@@ -23,8 +26,10 @@ export const usePrefsStore = create<PrefsState>()(
     (set) => ({
       theme: 'light',
       locale: resolveInitialLocale(typeof navigator === 'undefined' ? [] : navigator.languages ?? [navigator.language]),
+      animatedAvatars: true,
       setTheme: (theme) => set({ theme }),
-      setLocale: (locale) => set({ locale })
+      setLocale: (locale) => set({ locale }),
+      setAnimatedAvatars: (animatedAvatars) => set({ animatedAvatars })
     }),
     { name: 'bothub-prefs-v1' }
   )

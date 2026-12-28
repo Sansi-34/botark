@@ -126,8 +126,30 @@ public enum DesktopBridgeError: LocalizedError {
     }
 }
 
+/// Authoritative HTTP `/api/mobile/v1/snapshot` payload. Desktops advertising patch support
+/// include `snapshotRevision` (and optionally `snapshotEpoch`) so `snapshot_patch` tracking can
+/// resume immediately after an HTTP resync; older desktops omit both.
+public struct DesktopSnapshotState: Sendable {
+    public let snapshot: WorkspaceSnapshot
+    public let capabilities: [String]
+    public let snapshotRevision: Int?
+    public let snapshotEpoch: String?
+
+    public init(
+        snapshot: WorkspaceSnapshot,
+        capabilities: [String] = [],
+        snapshotRevision: Int? = nil,
+        snapshotEpoch: String? = nil
+    ) {
+        self.snapshot = snapshot
+        self.capabilities = capabilities
+        self.snapshotRevision = snapshotRevision
+        self.snapshotEpoch = snapshotEpoch
+    }
+}
+
 public actor DesktopBridgeClient {
-    /// Sync capabilities advertised to the desktop via the `caps` query param.
+    /// Sync capabilities advertised to the desktop via the `caps` query param and WS `hello`.
     /// `orca-platform-v1`: this build can decode platformId "orca" bots,
     /// accounts, and room members, so the desktop may include them in
     /// snapshots. Builds without the capability must never receive them
@@ -137,10 +159,41 @@ public actor DesktopBridgeClient {
     /// `decisions-v1`: this build renders unified Decision Inbox quick replies when
     /// the desktop echoes `decisions-v1`; older desktops omit it and get the legacy UI.
     /// `secret-input-v1`: this build renders masked write-only DS Bot secret inputs.
-    static let syncCapabilities = "orca-platform-v1,room-create-v1,decisions-v1,secret-input-v1"
+    /// `extended-platforms-v1`: this build decodes qwen, doubao, today, gemini, and gemini-web.
+    /// `room-memory-v1`: this build renders room memory, prompt budget, branch origin, and references.
+    /// `snapshot-patch-v1`: this build applies versioned `snapshot_patch` frames with full-snapshot fallback.
+    /// `live-runs-v1`: this build renders the Live Runs overview and can stop runs via `/live-runs/:runId/stop`.
+    public static let orcaPlatformCapability = "orca-platform-v1"
     public static let roomCreateCapability = "room-create-v1"
     public static let decisionsCapability = "decisions-v1"
     public static let secretInputCapability = "secret-input-v1"
+    public static let extendedPlatformsCapability = "extended-platforms-v1"
+    public static let roomMemoryCapability = "room-memory-v1"
+    public static let snapshotPatchCapability = "snapshot-patch-v1"
+    public static let liveRunsCapability = "live-runs-v1"
+
+    public static let syncCapabilityList: [String] = [
+        orcaPlatformCapability,
+        roomCreateCapability,
+        decisionsCapability,
+        secretInputCapability,
+        extendedPlatformsCapability,
+        roomMemoryCapability,
+        snapshotPatchCapability,
+        liveRunsCapability
+    ]
+
+    static let syncCapabilities = syncCapabilityList.joined(separator: ",")
+
+    /// Capability announcement sent once the live WebSocket handshake completes.
+    static func makeHelloFrame() -> String {
+        let payload: [String: Any] = ["type": "hello", "capabilities": syncCapabilityList]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return #"{"type":"hello"}"#
+        }
+        return text
+    }
 
     /// Well above the desktop's largest inline-media snapshot frame (`MAX_WS_BUFFERED_BYTES` is 16 MiB,
     /// and an 8 MiB inline video base64-encodes to ~10.7 MiB). Apple's 1 MiB default kills large snapshots with EMSGSIZE.
@@ -325,7 +378,7 @@ public actor DesktopBridgeClient {
 
     public func fetchSnapshotState(
         desktop: PairedDesktopInfo
-    ) async throws -> (snapshot: WorkspaceSnapshot, capabilities: [String]) {
+    ) async throws -> DesktopSnapshotState {
         guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/snapshot?caps=\(Self.syncCapabilities)") else {
             throw DesktopBridgeError.invalidResponse("Invalid URL")
         }
@@ -339,9 +392,21 @@ public actor DesktopBridgeClient {
         guard http.statusCode == 200 else {
             throw DesktopBridgeError.serverError(String.localizedStringWithFormat(String(localized: "Snapshot sync failed (HTTP %lld)"), http.statusCode))
         }
-        struct Wrapper: Decodable { let ok: Bool; let snapshot: WorkspaceSnapshot; let capabilities: [String]? }
         let decoded = try JSONDecoder().decode(Wrapper.self, from: data)
-        return (decoded.snapshot, decoded.capabilities ?? [])
+        return DesktopSnapshotState(
+            snapshot: decoded.snapshot,
+            capabilities: decoded.capabilities ?? [],
+            snapshotRevision: decoded.snapshotRevision,
+            snapshotEpoch: decoded.snapshotEpoch
+        )
+    }
+
+    struct Wrapper: Decodable {
+        let ok: Bool
+        let snapshot: WorkspaceSnapshot
+        let capabilities: [String]?
+        let snapshotRevision: Int?
+        let snapshotEpoch: String?
     }
 
     public func sendMessage(
@@ -432,11 +497,13 @@ public actor DesktopBridgeClient {
         return payload?.messageId
     }
 
-    public func createRoom(
+    /// Advertises `syncCapabilities` so the 201 create-room echo keeps extended-platform member
+    /// `platformId`s and room memory / prompt budget instead of stripping them until the next snapshot.
+    static func makeCreateRoomRequest(
         desktop: PairedDesktopInfo,
         request requestBody: CreateRoomRequest
-    ) async throws -> CreateRoomApiResponse {
-        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/rooms") else {
+    ) throws -> URLRequest {
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/rooms?caps=\(Self.syncCapabilities)") else {
             throw DesktopBridgeError.invalidResponse("Invalid URL")
         }
         var req = URLRequest(url: url)
@@ -444,6 +511,14 @@ public actor DesktopBridgeClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
         req.httpBody = try JSONEncoder().encode(requestBody)
+        return req
+    }
+
+    public func createRoom(
+        desktop: PairedDesktopInfo,
+        request requestBody: CreateRoomRequest
+    ) async throws -> CreateRoomApiResponse {
+        let req = try Self.makeCreateRoomRequest(desktop: desktop, request: requestBody)
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw DesktopBridgeError.invalidResponse("No status") }
         if http.statusCode == 401 { throw DesktopBridgeError.unauthorized }
@@ -465,6 +540,42 @@ public actor DesktopBridgeClient {
         req.httpMethod = "POST"
         req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
         _ = try? await session.data(for: req)
+    }
+
+    static func makeSendConclusionRequest(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        messageId: String
+    ) throws -> URLRequest {
+        let pathSegment = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))
+        let encodedRoom = roomId.addingPercentEncoding(withAllowedCharacters: pathSegment) ?? roomId
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/rooms/\(encodedRoom)/send-conclusion") else {
+            throw DesktopBridgeError.invalidResponse("Invalid URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONEncoder().encode(SendConclusionRequest(messageId: messageId))
+        return req
+    }
+
+    public func sendConclusionToParent(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        messageId: String
+    ) async throws -> SendConclusionApiResponse {
+        let req = try Self.makeSendConclusionRequest(desktop: desktop, roomId: roomId, messageId: messageId)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw DesktopBridgeError.invalidResponse("No status") }
+        if http.statusCode == 401 { throw DesktopBridgeError.unauthorized }
+        let payload = try? JSONDecoder().decode(SendConclusionApiResponse.self, from: data)
+        guard (200..<300).contains(http.statusCode), payload?.ok != false else {
+            throw DesktopBridgeError.serverError(
+                payload?.message ?? String.localizedStringWithFormat(String(localized: "Sending conclusion failed (HTTP %lld)"), http.statusCode)
+            )
+        }
+        return payload ?? SendConclusionApiResponse(ok: true)
     }
 
     public func decideApproval(
@@ -528,6 +639,135 @@ public actor DesktopBridgeClient {
             )
         }
         return payload
+    }
+
+    private static func encodePathSegment(_ raw: String) -> String {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    /// `POST /api/mobile/v1/live-runs/:runId/stop` with Bearer auth and an empty body.
+    static func makeStopLiveRunRequest(desktop: PairedDesktopInfo, runId: String) throws -> URLRequest {
+        let encodedRun = encodePathSegment(runId)
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/live-runs/\(encodedRun)/stop") else {
+            throw DesktopBridgeError.invalidResponse("Invalid URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
+        return req
+    }
+
+    public func stopLiveRun(desktop: PairedDesktopInfo, runId: String) async throws -> StopLiveRunApiResponse {
+        let req = try Self.makeStopLiveRunRequest(desktop: desktop, runId: runId)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw DesktopBridgeError.invalidResponse("No status") }
+        if http.statusCode == 401 { throw DesktopBridgeError.unauthorized }
+        let payload = try? JSONDecoder().decode(StopLiveRunApiResponse.self, from: data)
+        if http.statusCode == 404, payload?.isRunNotFound == true, let payload {
+            return payload
+        }
+        guard http.statusCode == 200, let payload, payload.ok else {
+            throw DesktopBridgeError.serverError(
+                payload?.message ?? String.localizedStringWithFormat(String(localized: "Stopping run failed (HTTP %lld)"), http.statusCode)
+            )
+        }
+        return payload
+    }
+
+    /// `GET /api/mobile/v1/prompt-templates` with Bearer auth.
+    static func makeFetchPromptTemplatesRequest(desktop: PairedDesktopInfo) throws -> URLRequest {
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/prompt-templates") else {
+            throw DesktopBridgeError.invalidResponse("Invalid URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
+        return req
+    }
+
+    public func fetchPromptTemplates(desktop: PairedDesktopInfo) async throws -> [SyncedPromptTemplate] {
+        let req = try Self.makeFetchPromptTemplatesRequest(desktop: desktop)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw DesktopBridgeError.invalidResponse("No status") }
+        if http.statusCode == 401 { throw DesktopBridgeError.unauthorized }
+        let payload = try? JSONDecoder().decode(PromptTemplatesApiResponse.self, from: data)
+        guard http.statusCode == 200, let payload, payload.ok else {
+            throw DesktopBridgeError.serverError(
+                payload?.message ?? String.localizedStringWithFormat(String(localized: "Loading prompt templates failed (HTTP %lld)"), http.statusCode)
+            )
+        }
+        return payload.templates ?? []
+    }
+
+    /// Advertises `syncCapabilities` so the desktop's per-request `allowedPlatforms` includes Orca and
+    /// extended platforms (qwen, doubao, today, gemini, gemini-web) instead of failing closed with 404.
+    private static func makeExportRequest(
+        desktop: PairedDesktopInfo,
+        collection: String,
+        id: String,
+        format: TranscriptExportFormat
+    ) throws -> URLRequest {
+        let encodedId = encodePathSegment(id)
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/\(collection)/\(encodedId)/export?format=\(format.rawValue)&caps=\(Self.syncCapabilities)") else {
+            throw DesktopBridgeError.invalidResponse("Invalid URL")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
+        return req
+    }
+
+    /// `GET /api/mobile/v1/bots/:botId/export?format=md|json&caps=...` with Bearer auth.
+    static func makeExportBotRequest(
+        desktop: PairedDesktopInfo,
+        botId: String,
+        format: TranscriptExportFormat
+    ) throws -> URLRequest {
+        try makeExportRequest(desktop: desktop, collection: "bots", id: botId, format: format)
+    }
+
+    /// `GET /api/mobile/v1/rooms/:roomId/export?format=md|json&caps=...` with Bearer auth.
+    static func makeExportRoomRequest(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        format: TranscriptExportFormat
+    ) throws -> URLRequest {
+        try makeExportRequest(desktop: desktop, collection: "rooms", id: roomId, format: format)
+    }
+
+    private func performExport(_ req: URLRequest) async throws -> TranscriptExportResult {
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw DesktopBridgeError.invalidResponse("No status") }
+        if http.statusCode == 401 { throw DesktopBridgeError.unauthorized }
+        struct ExportErrorResponse: Decodable { let message: String? }
+        guard http.statusCode == 200 else {
+            let payload = try? JSONDecoder().decode(ExportErrorResponse.self, from: data)
+            throw DesktopBridgeError.serverError(
+                payload?.message ?? String.localizedStringWithFormat(String(localized: "Export failed (HTTP %lld)"), http.statusCode)
+            )
+        }
+        let result = try JSONDecoder().decode(TranscriptExportResult.self, from: data)
+        guard result.ok else {
+            throw DesktopBridgeError.serverError(String.localizedStringWithFormat(String(localized: "Export failed (HTTP %lld)"), http.statusCode))
+        }
+        return result
+    }
+
+    public func exportBot(
+        desktop: PairedDesktopInfo,
+        botId: String,
+        format: TranscriptExportFormat
+    ) async throws -> TranscriptExportResult {
+        try await performExport(try Self.makeExportBotRequest(desktop: desktop, botId: botId, format: format))
+    }
+
+    public func exportRoom(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        format: TranscriptExportFormat
+    ) async throws -> TranscriptExportResult {
+        try await performExport(try Self.makeExportRoomRequest(desktop: desktop, roomId: roomId, format: format))
     }
 
     /// Opens an authenticated live WebSocket stream to BotArk Desktop.
@@ -692,6 +932,8 @@ public actor DesktopBridgeClient {
         guard isCurrentWebSocket(task, generation: generation), !didNotifyOpen else { return }
         didNotifyOpen = true
         lastActivityAt = Date()
+        let hello = Self.makeHelloFrame()
+        Task { try? await task.send(.string(hello)) }
         onOpen?()
     }
 

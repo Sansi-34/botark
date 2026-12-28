@@ -50,7 +50,7 @@ Mobile sync treats a paired phone as the same user. `POST /api/mobile/v1/pair` c
 | IPC | `bothub:mobile-sync:*` | `bothub:peer-sync:*` via `registerPeerSyncIpc()` beside `registerMobileSyncIpc()` |
 | Secrets | Device token hashes on disk | `internal.peer-sync.idKey` in `securityVault` |
 | Other state | — | `userData/peer-sync/` |
-| Listener | `19472`, `0.0.0.0`, `/api/mobile/v1/ws` | Other port, private/Tailscale bind, other path |
+| Listener | `19472`, `0.0.0.0`, `/api/mobile/v1/ws` | Preferred port `38471`, private/Tailscale bind, other path |
 
 **Lift sources.** `src/main/muse-native/noise.ts` is `Noise_XX_25519_AESGCM_SHA256`, initiator only, empty prologue, AES-GCM. `writeMessage3` (`noise.ts:192`) does `genX25519()` — a **new ephemeral static key every handshake**. `src/main/dsbot/dsBotNoise.ts` is a different cipher (`ChaChaPoly`) but is the full IK initiator **and** responder: `DsBotNoiseIkSession` (lines 434–502) takes `remotePublicKey` as `expectedRemoteStatic` and `destroy()`s the session if the decrypted static key does not match. Shared code is `src/main/crypto/noise/` (`CipherState`, `SymmetricState`, `HandshakeState`, XX and IK, both roles). `muse-native/noise.ts` re-exports the XX initiator. Do not fold DS Bot’s ChaChaPoly into Muse’s wire format.
 
@@ -90,7 +90,11 @@ Usable capabilities are the intersection; versions must overlap. Unknown types a
 
 After the split, DM payloads are JSON inside Noise transport (`v`, `id`, `type: "dm"`, `from`, `body`). `from` must match the pinned static key. `id` is the idempotency key and is **persisted across reconnects**. Ack is `{ "v": 1, "type": "ack", "id": "…" }`.
 
-Hosts come from `discoverReachableLanHosts()` (LAN, then Tailscale `100.64.0.0/10`). Bind those addresses only, not `0.0.0.0`, and do not put `127.0.0.1` in a real invite. IPC mirrors `MOBILE_SYNC_CHANNELS` under `bothub:peer-sync:` (`get-state`, `start`, `stop`, `rotate-invite`, `accept`, `decline`, `revoke`, `send`, `state-changed`, `inbound`) and uses the desktop-window check from `registerWorkspaceIpc`.
+Hosts come from `discoverReachableLanHosts()` (LAN, then Tailscale `100.64.0.0/10`). Bind those addresses only, not `0.0.0.0`, and do not put `127.0.0.1` in a real invite. The preferred listen port is `38471`. If every bind of that port fails with `EADDRINUSE`, PeerSync tries the next free ports, 32 in total: `38471`, then `38473`–`38503`. It skips `38472`, the default self-hosted relay port, and never binds `19472`. The invite and the handshake endpoints carry the port actually in use. Each profile stores that port in `userData/peer-sync/listen.json` so a restart keeps the same endpoint when it is still free. The file is only a hint: an unreadable file or a port below 1024 is ignored. A firewall that allows PeerSync has to allow the port shown in Settings, which can be a fallback port when two profiles run on one computer. Other bind errors still fail the start.
+
+When a stored endpoint refuses, resets, times out, or answers without completing the pinned handshake, reconnect also probes that 32-port window on the same host. Probes run eight at a time with a 400 ms limit on each step, and skip this desktop's own listener and the endpoints of directly connected peers. Sweeps back off per peer from 2 s to 60 s, plus up to 25% jitter, and reset once a direct link is up. The stored endpoint itself is still retried at the normal redial pace. A peer that moved outside the window needs a new invite or a later handshake. A listener accepts 120 direct upgrades per IP per minute, of which at most 20 may be pairing attempts, so reconnects cannot use up the pairing limit.
+
+IPC mirrors `MOBILE_SYNC_CHANNELS` under `bothub:peer-sync:` (`get-state`, `start`, `stop`, `rotate-invite`, `accept`, `decline`, `revoke`, `send`, `state-changed`, `inbound`) and uses the desktop-window check from `registerWorkspaceIpc`.
 
 Socket limits that PR 2b must ship (also gate 4): `maxPayload: 65536` set on the server **before** it buffers; binary frames only; one active socket per peer, keeping the side whose `peerId` is lexicographically smaller; a bounded outbox that pauses while `bufferedAmount` is over its cap.
 
@@ -148,5 +152,5 @@ Self-hosting notes are in [`relay.md`](relay.md).
 Decided above: IKpsk2 (not plaintext token, not XX), domain-separated keys, `signPub` bound to `handshakeHash`, fail-closed vault, injected static key, `destroy()` plus re-handshake, 2a-i / 2a-ii, strike rule, `hello` intersection, no `zod`, both-accept before DM, tombstones, author signatures.
 
 1. **First dispatch target.** Gemini API Key with `isolatedRun` is the first eligible adapter. Other adapters stay excluded until they can prove the same zero-leak isolated call.
-2. **Port.** Which listen port, other than mobile sync’s `19472`?
+2. **Port.** Decided: preferred listen port `38471`, with a free-port fallback when that address is already in use. Never `19472`.
 3. **Roster cap.** Is 16 participants, including bots, right for PR 3a?
